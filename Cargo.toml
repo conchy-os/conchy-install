@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/tui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Conchy OS Team"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/conchy-os/conchy-install"
+
+[profile.release]
+lto = "thin"

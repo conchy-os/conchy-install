@@ -25,6 +25,7 @@ pub enum TextField {
     Keymap,
     Timezone,
     LuksPassphrase,
+    Tpm2Pin,
     Hostname,
     Username,
     Password,
@@ -71,6 +72,7 @@ impl WizardState {
             (WizardStep::LocaleKeymap, 1) => Some(TextField::Keymap),
             (WizardStep::LocaleKeymap, 2) => Some(TextField::Timezone),
             (WizardStep::StorageOptions, 3) => Some(TextField::LuksPassphrase),
+            (WizardStep::StorageOptions, 6) => Some(TextField::Tpm2Pin),
             (WizardStep::AccountHost, 0) => Some(TextField::Hostname),
             (WizardStep::AccountHost, 1) => Some(TextField::Username),
             (WizardStep::AccountHost, 2) => Some(TextField::Password),
@@ -109,7 +111,7 @@ impl WizardState {
                     }
                 }
                 WizardStep::StorageOptions => {
-                    self.active_field_idx = (self.active_field_idx + 1) % 4;
+                    self.active_field_idx = (self.active_field_idx + 1) % 7;
                 }
                 WizardStep::AccountHost => {
                     self.active_field_idx = (self.active_field_idx + 1) % 3;
@@ -128,7 +130,7 @@ impl WizardState {
                     }
                 }
                 WizardStep::StorageOptions => {
-                    self.active_field_idx = (self.active_field_idx + 3) % 4;
+                    self.active_field_idx = (self.active_field_idx + 6) % 7;
                 }
                 WizardStep::AccountHost => {
                     self.active_field_idx = (self.active_field_idx + 2) % 3;
@@ -137,9 +139,21 @@ impl WizardState {
             },
             KeyCode::Char(' ') if self.step == WizardStep::StorageOptions => {
                 match self.active_field_idx {
-                    0 => self.answers.encrypt_luks = !self.answers.encrypt_luks,
+                    0 => {
+                        self.answers.encrypt_luks = !self.answers.encrypt_luks;
+                        if !self.answers.encrypt_luks {
+                            self.answers.enable_tpm2 = false;
+                        }
+                    }
                     1 => self.answers.enable_home_snapshots = !self.answers.enable_home_snapshots,
                     2 => self.answers.enable_hibernation = !self.answers.enable_hibernation,
+                    4 => self.answers.enable_secure_boot = !self.answers.enable_secure_boot,
+                    5 => {
+                        self.answers.enable_tpm2 = !self.answers.enable_tpm2;
+                        if self.answers.enable_tpm2 {
+                            self.answers.encrypt_luks = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -187,12 +201,15 @@ fn handle_text_edit(answers: &mut InstallAnswers, field: TextField, key: KeyEven
         TextField::Keymap => &mut answers.keymap,
         TextField::Timezone => &mut answers.timezone,
         TextField::LuksPassphrase => answers.luks_passphrase.get_or_insert_with(String::new),
+        TextField::Tpm2Pin => answers.tpm2_pin.get_or_insert_with(String::new),
         TextField::Hostname => &mut answers.hostname,
         TextField::Username => &mut answers.username,
         TextField::Password => &mut answers.password,
     };
     match key.code {
-        KeyCode::Char(c) if !(c == ' ' && matches!(field, TextField::LuksPassphrase)) => {
+        KeyCode::Char(c)
+            if !(c == ' ' && matches!(field, TextField::LuksPassphrase | TextField::Tpm2Pin)) =>
+        {
             target.push(c);
             true
         }
@@ -345,6 +362,7 @@ fn render_disks(f: &mut Frame<'_>, area: ratatui::layout::Rect, state: &WizardSt
 
 fn render_storage(f: &mut Frame<'_>, area: ratatui::layout::Rect, state: &WizardState) {
     let pass = state.answers.luks_passphrase.as_deref().unwrap_or("");
+    let tpm_pin = state.answers.tpm2_pin.as_deref().unwrap_or("");
     let lines = vec![
         field_line(
             "Encrypt root with LUKS2",
@@ -382,10 +400,36 @@ fn render_storage(f: &mut Frame<'_>, area: ratatui::layout::Rect, state: &Wizard
             state.active_field_idx == 3,
             true,
         ),
+        field_line(
+            "Enable UEFI Secure Boot (sbctl + Limine BLAKE2b)",
+            if state.answers.enable_secure_boot {
+                "[x]"
+            } else {
+                "[ ]"
+            },
+            state.active_field_idx == 4,
+            false,
+        ),
+        field_line(
+            "Enable TPM2 + PIN unlock (PCR 7)",
+            if state.answers.enable_tpm2 {
+                "[x]"
+            } else {
+                "[ ]"
+            },
+            state.active_field_idx == 5,
+            false,
+        ),
+        field_line(
+            "TPM2 PIN (if TPM2 enabled)",
+            tpm_pin,
+            state.active_field_idx == 6,
+            true,
+        ),
     ];
     let p = Paragraph::new(lines).block(
         Block::default()
-            .title("Step 3/5: Btrfs Layout, LUKS2 & Hibernation")
+            .title("Step 3/5: Btrfs, LUKS2, TPM2+PIN & Secure Boot")
             .borders(Borders::ALL),
     );
     f.render_widget(p, area);

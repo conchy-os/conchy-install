@@ -16,6 +16,8 @@ pub fn default_base_packages() -> Vec<String> {
         "dosfstools",
         "efibootmgr",
         "dracut",
+        "tpm2-tools",
+        "sbctl",
         "NetworkManager",
         "sudo",
         "chrony",
@@ -35,6 +37,16 @@ pub struct InstallAnswers {
     pub encrypt_luks: bool,
     #[serde(default)]
     pub luks_passphrase: Option<String>,
+    #[serde(default)]
+    pub enable_tpm2: bool,
+    #[serde(default)]
+    pub tpm2_pin: Option<String>,
+    #[serde(default = "default_tpm2_pcrs")]
+    pub tpm2_pcrs: String,
+    #[serde(default)]
+    pub enable_secure_boot: bool,
+    #[serde(default = "default_true")]
+    pub secure_boot_microsoft_keys: bool,
     pub enable_home_snapshots: bool,
     pub enable_hibernation: bool,
     #[serde(default)]
@@ -64,6 +76,14 @@ fn default_log_path() -> PathBuf {
     PathBuf::from("/var/log/conchy-install.log")
 }
 
+fn default_tpm2_pcrs() -> String {
+    "7".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 impl Default for InstallAnswers {
     fn default() -> Self {
         Self {
@@ -73,6 +93,11 @@ impl Default for InstallAnswers {
             disk: PathBuf::from("/dev/vda"),
             encrypt_luks: false,
             luks_passphrase: None,
+            enable_tpm2: false,
+            tpm2_pin: None,
+            tpm2_pcrs: default_tpm2_pcrs(),
+            enable_secure_boot: false,
+            secure_boot_microsoft_keys: true,
             enable_home_snapshots: false,
             enable_hibernation: true,
             swap_size_mib: None,
@@ -128,6 +153,14 @@ impl InstallAnswers {
                 .is_empty()
         {
             bail!("luks_passphrase must be provided when encrypt_luks is true");
+        }
+        if self.enable_tpm2 {
+            if !self.encrypt_luks {
+                bail!("enable_tpm2 requires encrypt_luks to be true");
+            }
+            if self.tpm2_pin.as_deref().unwrap_or_default().is_empty() {
+                bail!("tpm2_pin must be provided when enable_tpm2 is true");
+            }
         }
         if self.packages.is_empty() {
             bail!("package list cannot be empty");

@@ -394,6 +394,23 @@ where
         }
         guard.mount_points.push(dst);
     }
+    let host_efivars = Path::new("/sys/firmware/efi/efivars");
+    if host_efivars.is_dir() {
+        let target_efivars = answers.root_mount.join("sys/firmware/efi/efivars");
+        if fs::create_dir_all(&target_efivars).is_ok()
+            && run_cmd(
+                "mount",
+                &[
+                    "--bind",
+                    &host_efivars.to_string_lossy(),
+                    &target_efivars.to_string_lossy(),
+                ],
+                &mut logger,
+            ) == 0
+        {
+            guard.mount_points.push(target_efivars);
+        }
+    }
 
     let kernel_version = discover_installed_kernel_version(&boot_mount)?;
     let configs = render_target_configs(
@@ -417,6 +434,11 @@ where
         dracut_dir.join("10-conchy-resume.conf"),
         &configs.dracut_conf,
     )?;
+    if let Some(sb_cfg) = &configs.secureboot_conf {
+        let conchy_etc = answers.root_mount.join("etc/conchy");
+        fs::create_dir_all(&conchy_etc)?;
+        fs::write(conchy_etc.join("secureboot.conf"), sb_cfg)?;
+    }
     fs::write(
         answers.root_mount.join("etc/hostname"),
         format!("{}\n", answers.hostname),
@@ -500,28 +522,48 @@ where
     )?;
 
     let root_str = answers.root_mount.to_string_lossy().into_owned();
+    let _ = run_cmd(
+        "chroot",
+        &[&root_str, "/usr/bin/xbps-reconfigure", "-f", "base-files"],
+        &mut logger,
+    );
+    let _ = run_cmd(
+        "chroot",
+        &[
+            &root_str,
+            "/usr/bin/xbps-reconfigure",
+            "-f",
+            "glibc-locales",
+        ],
+        &mut logger,
+    );
+    let _ = run_cmd(
+        "chroot",
+        &[&root_str, "/usr/bin/xbps-reconfigure", "-fa"],
+        &mut logger,
+    );
+
     let user_cmd = format!(
-        "id -u {u} >/dev/null 2>&1 || useradd -m -G wheel,video,input,audio,network,_seatd -s /bin/bash {u}",
+        "PATH=/usr/sbin:/usr/bin:/sbin:/bin; \
+         if ! id -u {u} >/dev/null 2>&1; then \
+           gs=''; for g in wheel video input audio network _seatd; do \
+             grep -q \"^$g:\" /etc/group && gs=\"${{gs:+$gs,}}$g\"; \
+           done; \
+           if [ -n \"$gs\" ]; then useradd -m -G \"$gs\" -s /bin/bash {u}; else useradd -m -s /bin/bash {u}; fi; \
+         fi",
         u = answers.username
     );
-    run_checked("chroot", &[&root_str, "sh", "-c", &user_cmd], &mut logger)?;
+    run_checked(
+        "chroot",
+        &[&root_str, "/bin/sh", "-c", &user_cmd],
+        &mut logger,
+    )?;
     run_with_stdin(
         "chroot",
-        &[&root_str, "chpasswd"],
+        &[&root_str, "/usr/bin/chpasswd"],
         &format!("{}:{}\n", answers.username, answers.password),
         &mut logger,
     )?;
-
-    let _ = run_cmd(
-        "chroot",
-        &[&root_str, "xbps-reconfigure", "-f", "glibc-locales"],
-        &mut logger,
-    );
-    let _ = run_cmd(
-        "chroot",
-        &[&root_str, "xbps-reconfigure", "-fa"],
-        &mut logger,
-    );
 
     if answers.root_mount.join("usr/bin/conchy-system").exists() {
         run_checked(
@@ -548,17 +590,87 @@ where
         )?;
     }
 
+    if plan.enable_secure_boot && answers.root_mount.join("usr/bin/conchy-system").exists() {
+        step!("Configuring UEFI Secure Boot keys via sbctl");
+        let mut sb_args = vec![
+            root_str.as_str(),
+            "conchy-system",
+            "secureboot",
+            "setup",
+            "--esp",
+            "/boot",
+            "--skip-sign",
+        ];
+        if !answers.secure_boot_microsoft_keys {
+            sb_args.push("--microsoft=false");
+        }
+        run_checked("chroot", &sb_args, &mut logger)?;
+    }
+
+    if plan.enable_tpm2 && answers.root_mount.join("usr/bin/conchy-system").exists() {
+        let tpm_present = Path::new("/dev/tpmrm0").exists();
+        let sb_already_active = is_uefi_secure_boot_active();
+        if !tpm_present {
+            step!(
+                "Warning: /dev/tpmrm0 not detected; skipping TPM2 enrollment (dracut module installed)"
+            );
+        } else if plan.enable_secure_boot && !sb_already_active {
+            step!(&format!(
+                "Secure Boot will activate on next reboot (changing PCR 7); skipping pre-reboot TPM2 seal. \
+                 After booting with Secure Boot active, run: conchy-system tpm enroll --device {} --pcrs {}",
+                plan.root_partition.display(),
+                plan.tpm2_pcrs
+            ));
+        } else if let (Some(pin), Some(pass)) = (
+            answers.tpm2_pin.as_deref(),
+            answers.luks_passphrase.as_deref(),
+        ) {
+            step!(&format!(
+                "Enrolling TPM2+PIN LUKS2 token (PCR {})",
+                plan.tpm2_pcrs
+            ));
+            let pin_tmp = answers.root_mount.join("tmp/.conchy-tpm-pin");
+            let pass_tmp = answers.root_mount.join("tmp/.conchy-luks-pass");
+            fs::write(&pin_tmp, pin)?;
+            fs::write(&pass_tmp, pass)?;
+            let _ = fs::set_permissions(&pin_tmp, fs::Permissions::from_mode(0o600));
+            let _ = fs::set_permissions(&pass_tmp, fs::Permissions::from_mode(0o600));
+            let dev_s = plan.root_partition.to_string_lossy().into_owned();
+            let res = run_checked(
+                "chroot",
+                &[
+                    &root_str,
+                    "conchy-system",
+                    "tpm",
+                    "enroll",
+                    "--device",
+                    &dev_s,
+                    "--pcrs",
+                    &plan.tpm2_pcrs,
+                    "--pin-file",
+                    "/tmp/.conchy-tpm-pin",
+                    "--passphrase-file",
+                    "/tmp/.conchy-luks-pass",
+                ],
+                &mut logger,
+            );
+            let _ = fs::remove_file(&pin_tmp);
+            let _ = fs::remove_file(&pass_tmp);
+            res?;
+        }
+    }
+
     if answers.root_mount.join("usr/bin/conchy-snap-boot").exists() {
         run_checked(
             "chroot",
             &[&root_str, "conchy-snap-boot", "install-hook"],
             &mut logger,
         )?;
-        run_checked(
-            "chroot",
-            &[&root_str, "conchy-snap-boot", "sync"],
-            &mut logger,
-        )?;
+        let mut sync_args = vec![root_str.as_str(), "conchy-snap-boot", "sync"];
+        if plan.enable_secure_boot {
+            sync_args.push("--secure-boot");
+        }
+        run_checked("chroot", &sync_args, &mut logger)?;
     }
 
     // Persist install log into target /var/log/conchy-install.log.
@@ -569,6 +681,15 @@ where
     guard.unmount_all();
     step!("Conchy OS installation finished cleanly.");
     Ok(plan)
+}
+
+fn is_uefi_secure_boot_active() -> bool {
+    let path =
+        Path::new("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c");
+    fs::read(path)
+        .ok()
+        .and_then(|data| data.get(4).copied())
+        .is_some_and(|b| b != 0)
 }
 
 fn resolve_repositories(configured: &[String]) -> Vec<String> {

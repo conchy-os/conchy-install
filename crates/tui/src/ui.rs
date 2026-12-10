@@ -1,18 +1,23 @@
 use std::path::PathBuf;
 
-use conchy_install_core::{BlockDisk, InstallAnswers, build_install_plan};
+use conchy_install_core::{
+    BlockDisk, HardwarePackageOption, InstallAnswers, MediaVerifyState, NetworkStatus,
+    StreamProgress, WifiNetwork, build_install_plan, collect_selected_hardware_packages,
+};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WizardStep {
+    Welcome,
     LocaleKeymap,
     DiskSelect,
     StorageOptions,
+    HardwareNetwork,
     AccountHost,
     Review,
     Installing,
@@ -26,6 +31,7 @@ pub enum TextField {
     Timezone,
     LuksPassphrase,
     Tpm2Pin,
+    ExtraPackages,
     Hostname,
     Username,
     Password,
@@ -37,15 +43,36 @@ pub struct WizardState {
     pub answers: InstallAnswers,
     pub disks: Vec<BlockDisk>,
     pub selected_disk_idx: usize,
+    pub hw_options: Vec<HardwarePackageOption>,
+    pub extra_packages_input: String,
+    pub has_btrfs_image: bool,
+    pub media_verify: MediaVerifyState,
+    pub network_status: NetworkStatus,
+    pub wifi_modal_open: bool,
+    pub wifi_networks: Vec<WifiNetwork>,
+    pub selected_wifi_idx: usize,
+    pub wifi_password: String,
+    pub wifi_entering_password: bool,
+    pub wifi_scan_requested: bool,
+    pub wifi_connect_requested: Option<(String, String)>,
+    pub just_try_requested: bool,
     pub active_field_idx: usize,
     pub logs: Vec<String>,
+    pub stream_progress: Option<StreamProgress>,
     pub status_error: Option<String>,
     pub start_install_requested: bool,
     pub dry_run: bool,
 }
 
 impl WizardState {
-    pub fn new(disks: Vec<BlockDisk>, dry_run: bool, log_path: Option<PathBuf>) -> Self {
+    pub fn new(
+        disks: Vec<BlockDisk>,
+        hw_options: Vec<HardwarePackageOption>,
+        has_btrfs_image: bool,
+        network_status: NetworkStatus,
+        dry_run: bool,
+        log_path: Option<PathBuf>,
+    ) -> Self {
         let mut answers = InstallAnswers::default();
         if let Some(first) = disks.first() {
             answers.disk = first.path.clone();
@@ -54,25 +81,62 @@ impl WizardState {
             answers.log_path = p;
         }
         Self {
-            step: WizardStep::LocaleKeymap,
+            step: WizardStep::Welcome,
             answers,
             disks,
             selected_disk_idx: 0,
+            hw_options,
+            extra_packages_input: String::new(),
+            has_btrfs_image,
+            media_verify: MediaVerifyState::NotApplicable,
+            network_status,
+            wifi_modal_open: false,
+            wifi_networks: Vec::new(),
+            selected_wifi_idx: 0,
+            wifi_password: String::new(),
+            wifi_entering_password: false,
+            wifi_scan_requested: false,
+            wifi_connect_requested: None,
+            just_try_requested: false,
             active_field_idx: 0,
             logs: Vec::new(),
+            stream_progress: None,
             status_error: None,
             start_install_requested: false,
             dry_run,
         }
     }
 
+    pub fn prepare_answers_for_install(&mut self) {
+        let mut extras = collect_selected_hardware_packages(&self.hw_options);
+        for tok in self
+            .extra_packages_input
+            .split(|c: char| c.is_whitespace() || c == ',')
+        {
+            let pkg = tok.trim();
+            if !pkg.is_empty() && !extras.iter().any(|e| e == pkg) {
+                extras.push(pkg.to_string());
+            }
+        }
+        self.answers.extra_packages = extras;
+    }
+
+    fn hw_field_count(&self) -> usize {
+        // N hardware options + online repos toggle + extra packages input
+        self.hw_options.len() + 2
+    }
+
     pub fn active_text_field(&self) -> Option<TextField> {
+        let hw_extra_idx = self.hw_options.len() + 1;
         match (self.step, self.active_field_idx) {
             (WizardStep::LocaleKeymap, 0) => Some(TextField::Locale),
-            (WizardStep::LocaleKeymap, 1) => Some(TextField::Keymap),
-            (WizardStep::LocaleKeymap, 2) => Some(TextField::Timezone),
+            (WizardStep::LocaleKeymap, 2) => Some(TextField::Keymap),
+            (WizardStep::LocaleKeymap, 3) => Some(TextField::Timezone),
             (WizardStep::StorageOptions, 3) => Some(TextField::LuksPassphrase),
             (WizardStep::StorageOptions, 6) => Some(TextField::Tpm2Pin),
+            (WizardStep::HardwareNetwork, idx) if idx == hw_extra_idx => {
+                Some(TextField::ExtraPackages)
+            }
             (WizardStep::AccountHost, 0) => Some(TextField::Hostname),
             (WizardStep::AccountHost, 1) => Some(TextField::Username),
             (WizardStep::AccountHost, 2) => Some(TextField::Password),
@@ -82,6 +146,10 @@ impl WizardState {
 
     /// Processes keyboard input; returns `true` when the user wants to quit the UI.
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        if self.wifi_modal_open {
+            return self.handle_wifi_modal_key(key);
+        }
+
         if key.code == KeyCode::Esc {
             return true;
         }
@@ -90,11 +158,46 @@ impl WizardState {
         match self.step {
             WizardStep::Done => return matches!(key.code, KeyCode::Enter | KeyCode::Char('q')),
             WizardStep::Installing => return false,
+            WizardStep::Welcome => match key.code {
+                KeyCode::Enter | KeyCode::Right => {
+                    self.step = WizardStep::LocaleKeymap;
+                    self.active_field_idx = 0;
+                    return false;
+                }
+                KeyCode::Char('t') | KeyCode::Char('T') | KeyCode::Char(' ') => {
+                    self.just_try_requested = true;
+                    return false;
+                }
+                KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Char('q') => return true,
+                _ => return false,
+            },
             _ => {}
         }
 
+        // Quick Russian/English switch on Locale field via Space.
+        if self.step == WizardStep::LocaleKeymap
+            && self.active_field_idx == 0
+            && key.code == KeyCode::Char(' ')
+        {
+            if self.answers.locale == "en_US.UTF-8" {
+                self.answers.locale = "ru_RU.UTF-8".into();
+                self.answers.include_russian_locale = true;
+            } else {
+                self.answers.locale = "en_US.UTF-8".into();
+            }
+            return false;
+        }
+
+        if self.step == WizardStep::HardwareNetwork
+            && self.active_text_field().is_none()
+            && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W'))
+        {
+            self.wifi_scan_requested = true;
+            return false;
+        }
+
         if let Some(tf) = self.active_text_field()
-            && handle_text_edit(&mut self.answers, tf, key)
+            && handle_text_edit(&mut self.answers, &mut self.extra_packages_input, tf, key)
         {
             return false;
         }
@@ -102,7 +205,7 @@ impl WizardState {
         match key.code {
             KeyCode::Tab | KeyCode::Down => match self.step {
                 WizardStep::LocaleKeymap => {
-                    self.active_field_idx = (self.active_field_idx + 1) % 3;
+                    self.active_field_idx = (self.active_field_idx + 1) % 4;
                 }
                 WizardStep::DiskSelect => {
                     if !self.disks.is_empty() {
@@ -113,6 +216,10 @@ impl WizardState {
                 WizardStep::StorageOptions => {
                     self.active_field_idx = (self.active_field_idx + 1) % 7;
                 }
+                WizardStep::HardwareNetwork => {
+                    let count = self.hw_field_count();
+                    self.active_field_idx = (self.active_field_idx + 1) % count;
+                }
                 WizardStep::AccountHost => {
                     self.active_field_idx = (self.active_field_idx + 1) % 3;
                 }
@@ -120,7 +227,7 @@ impl WizardState {
             },
             KeyCode::BackTab | KeyCode::Up => match self.step {
                 WizardStep::LocaleKeymap => {
-                    self.active_field_idx = (self.active_field_idx + 2) % 3;
+                    self.active_field_idx = (self.active_field_idx + 3) % 4;
                 }
                 WizardStep::DiskSelect => {
                     if !self.disks.is_empty() {
@@ -132,11 +239,20 @@ impl WizardState {
                 WizardStep::StorageOptions => {
                     self.active_field_idx = (self.active_field_idx + 6) % 7;
                 }
+                WizardStep::HardwareNetwork => {
+                    let count = self.hw_field_count();
+                    self.active_field_idx = (self.active_field_idx + count - 1) % count;
+                }
                 WizardStep::AccountHost => {
                     self.active_field_idx = (self.active_field_idx + 2) % 3;
                 }
                 _ => {}
             },
+            KeyCode::Char(' ') if self.step == WizardStep::LocaleKeymap => {
+                if self.active_field_idx == 1 {
+                    self.answers.include_russian_locale = !self.answers.include_russian_locale;
+                }
+            }
             KeyCode::Char(' ') if self.step == WizardStep::StorageOptions => {
                 match self.active_field_idx {
                     0 => {
@@ -157,8 +273,70 @@ impl WizardState {
                     _ => {}
                 }
             }
+            KeyCode::Char(' ') if self.step == WizardStep::HardwareNetwork => {
+                if self.active_field_idx < self.hw_options.len() {
+                    let opt = &mut self.hw_options[self.active_field_idx];
+                    opt.enabled = !opt.enabled;
+                } else if self.active_field_idx == self.hw_options.len() {
+                    self.answers.enable_online_repos = !self.answers.enable_online_repos;
+                }
+            }
             KeyCode::Left => self.prev_step(),
             KeyCode::Right | KeyCode::Enter => self.next_step(),
+            _ => {}
+        }
+        false
+    }
+
+    fn handle_wifi_modal_key(&mut self, key: KeyEvent) -> bool {
+        if key.code == KeyCode::Esc {
+            self.wifi_modal_open = false;
+            self.wifi_entering_password = false;
+            self.wifi_password.clear();
+            return false;
+        }
+        if self.wifi_entering_password {
+            match key.code {
+                KeyCode::Enter => {
+                    if let Some(net) = self.wifi_networks.get(self.selected_wifi_idx) {
+                        self.wifi_connect_requested =
+                            Some((net.ssid.clone(), self.wifi_password.clone()));
+                        self.wifi_entering_password = false;
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.wifi_password.pop();
+                }
+                KeyCode::Char(c) => self.wifi_password.push(c),
+                _ => {}
+            }
+            return false;
+        }
+
+        match key.code {
+            KeyCode::Up => {
+                if !self.wifi_networks.is_empty() {
+                    self.selected_wifi_idx = (self.selected_wifi_idx + self.wifi_networks.len()
+                        - 1)
+                        % self.wifi_networks.len();
+                }
+            }
+            KeyCode::Down => {
+                if !self.wifi_networks.is_empty() {
+                    self.selected_wifi_idx =
+                        (self.selected_wifi_idx + 1) % self.wifi_networks.len();
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(net) = self.wifi_networks.get(self.selected_wifi_idx) {
+                    if net.security.eq_ignore_ascii_case("open") {
+                        self.wifi_connect_requested = Some((net.ssid.clone(), String::new()));
+                    } else {
+                        self.wifi_password.clear();
+                        self.wifi_entering_password = true;
+                    }
+                }
+            }
             _ => {}
         }
         false
@@ -167,10 +345,12 @@ impl WizardState {
     fn prev_step(&mut self) {
         self.active_field_idx = 0;
         self.step = match self.step {
-            WizardStep::LocaleKeymap => WizardStep::LocaleKeymap,
+            WizardStep::Welcome => WizardStep::Welcome,
+            WizardStep::LocaleKeymap => WizardStep::Welcome,
             WizardStep::DiskSelect => WizardStep::LocaleKeymap,
             WizardStep::StorageOptions => WizardStep::DiskSelect,
-            WizardStep::AccountHost => WizardStep::StorageOptions,
+            WizardStep::HardwareNetwork => WizardStep::StorageOptions,
+            WizardStep::AccountHost => WizardStep::HardwareNetwork,
             WizardStep::Review => WizardStep::AccountHost,
             other => other,
         };
@@ -179,14 +359,23 @@ impl WizardState {
     fn next_step(&mut self) {
         self.active_field_idx = 0;
         match self.step {
+            WizardStep::Welcome => self.step = WizardStep::LocaleKeymap,
             WizardStep::LocaleKeymap => self.step = WizardStep::DiskSelect,
             WizardStep::DiskSelect => self.step = WizardStep::StorageOptions,
-            WizardStep::StorageOptions => self.step = WizardStep::AccountHost,
+            WizardStep::StorageOptions => self.step = WizardStep::HardwareNetwork,
+            WizardStep::HardwareNetwork => self.step = WizardStep::AccountHost,
             WizardStep::AccountHost => match self.answers.validate() {
-                Ok(()) => self.step = WizardStep::Review,
+                Ok(()) => {
+                    self.prepare_answers_for_install();
+                    self.step = WizardStep::Review;
+                }
                 Err(e) => self.status_error = Some(e.to_string()),
             },
             WizardStep::Review => {
+                if let MediaVerifyState::Failed(err) = &self.media_verify {
+                    self.status_error = Some(err.clone());
+                    return;
+                }
                 self.step = WizardStep::Installing;
                 self.start_install_requested = true;
             }
@@ -195,20 +384,30 @@ impl WizardState {
     }
 }
 
-fn handle_text_edit(answers: &mut InstallAnswers, field: TextField, key: KeyEvent) -> bool {
+fn handle_text_edit(
+    answers: &mut InstallAnswers,
+    extra_packages_input: &mut String,
+    field: TextField,
+    key: KeyEvent,
+) -> bool {
     let target: &mut String = match field {
         TextField::Locale => &mut answers.locale,
         TextField::Keymap => &mut answers.keymap,
         TextField::Timezone => &mut answers.timezone,
         TextField::LuksPassphrase => answers.luks_passphrase.get_or_insert_with(String::new),
         TextField::Tpm2Pin => answers.tpm2_pin.get_or_insert_with(String::new),
+        TextField::ExtraPackages => extra_packages_input,
         TextField::Hostname => &mut answers.hostname,
         TextField::Username => &mut answers.username,
         TextField::Password => &mut answers.password,
     };
     match key.code {
         KeyCode::Char(c)
-            if !(c == ' ' && matches!(field, TextField::LuksPassphrase | TextField::Tpm2Pin)) =>
+            if !(c == ' '
+                && matches!(
+                    field,
+                    TextField::LuksPassphrase | TextField::Tpm2Pin | TextField::Locale
+                )) =>
         {
             target.push(c);
             true
@@ -227,12 +426,18 @@ pub fn render(f: &mut Frame<'_>, state: &WizardState) {
         .margin(1)
         .constraints([
             Constraint::Length(3),
-            Constraint::Min(10),
+            Constraint::Min(12),
             Constraint::Length(3),
         ])
         .split(f.area());
 
-    let mode_tag = if state.dry_run { " [DRY-RUN]" } else { "" };
+    let mode_tag = if state.dry_run {
+        " [DRY-RUN]"
+    } else if state.has_btrfs_image {
+        " [BTRFS OFFLINE IMAGE]"
+    } else {
+        ""
+    };
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
             format!(" Conchy OS Installer{mode_tag} "),
@@ -246,12 +451,18 @@ pub fn render(f: &mut Frame<'_>, state: &WizardState) {
     f.render_widget(header, chunks[0]);
 
     match state.step {
+        WizardStep::Welcome => render_welcome(f, chunks[1], state),
         WizardStep::LocaleKeymap => render_locale(f, chunks[1], state),
         WizardStep::DiskSelect => render_disks(f, chunks[1], state),
         WizardStep::StorageOptions => render_storage(f, chunks[1], state),
+        WizardStep::HardwareNetwork => render_hardware_network(f, chunks[1], state),
         WizardStep::AccountHost => render_account(f, chunks[1], state),
         WizardStep::Review => render_review(f, chunks[1], state),
         WizardStep::Installing | WizardStep::Done => render_progress(f, chunks[1], state),
+    }
+
+    if state.wifi_modal_open {
+        render_wifi_modal(f, f.area(), state);
     }
 
     let footer_text = if let Some(err) = &state.status_error {
@@ -259,6 +470,14 @@ pub fn render(f: &mut Frame<'_>, state: &WizardState) {
             format!("Error: {err}"),
             Style::default().fg(Color::Red),
         ))
+    } else if state.step == WizardStep::Welcome {
+        Line::from(
+            "Enter = Install Conchy OS  •  T / Space = Just Try Live Desktop  •  S / Esc = Rescue Shell",
+        )
+    } else if state.step == WizardStep::HardwareNetwork {
+        Line::from(
+            "Up/Down = select  •  Space = toggle  •  W = Wi-Fi  •  Left = back  •  Enter = next",
+        )
     } else {
         Line::from(
             "Keys: Up/Down or Tab = select field  •  Space = toggle  •  Left = back  •  Enter/Right = next  •  Esc = quit",
@@ -266,6 +485,79 @@ pub fn render(f: &mut Frame<'_>, state: &WizardState) {
     };
     let footer = Paragraph::new(footer_text).block(Block::default().borders(Borders::ALL));
     f.render_widget(footer, chunks[2]);
+}
+
+fn render_welcome(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
+    let verify_line = match &state.media_verify {
+        MediaVerifyState::NotApplicable => Line::from(Span::styled(
+            "Media mode: Package / Repository install",
+            Style::default().fg(Color::Gray),
+        )),
+        MediaVerifyState::Verifying => Line::from(Span::styled(
+            "Media check: Verifying SHA-256 checksums & warming RAM cache...",
+            Style::default().fg(Color::Yellow),
+        )),
+        MediaVerifyState::Verified { checked_files } => Line::from(Span::styled(
+            format!(
+                "Media check: Verified OK ({checked_files} files) — ready for fast offline install"
+            ),
+            Style::default().fg(Color::Green),
+        )),
+        MediaVerifyState::Failed(err) => Line::from(Span::styled(
+            format!("Media check FAILED: {err}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )),
+    };
+
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "   ██████╗ ██████╗ ███╗   ██╗ ██████╗██╗  ██╗██╗   ██╗",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "  ██╔════╝██╔═══██╗████╗  ██║██╔════╝██║  ██║╚██╗ ██╔╝",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "  ██║     ██║   ██║██╔██╗ ██║██║     ███████║ ╚████╔╝ ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "  ╚██████╗╚██████╔╝██║ ╚████║╚██████╗██║  ██║   ██║   ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  [Enter]  Install Conchy OS (fast offline Btrfs image + hardware detection)",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "  [T]      Just Try Conchy OS Live (launches full desktop without touching disks)",
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from("  [S]      Drop to Rescue Shell"),
+        Line::from(""),
+        verify_line,
+        Line::from(format!("Network: {}", state.network_status.active_summary)),
+    ];
+
+    let p = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .title("Welcome to Conchy OS")
+            .borders(Borders::ALL),
+    );
+    f.render_widget(p, area);
 }
 
 fn field_line(label: &str, val: &str, active: bool, masked: bool) -> Line<'static> {
@@ -287,36 +579,46 @@ fn field_line(label: &str, val: &str, active: bool, masked: bool) -> Line<'stati
     ))
 }
 
-fn render_locale(f: &mut Frame<'_>, area: ratatui::layout::Rect, state: &WizardState) {
+fn render_locale(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
     let lines = vec![
         field_line(
-            "Locale",
+            "Primary Locale (Space: en_US / ru_RU, or type custom)",
             &state.answers.locale,
             state.active_field_idx == 0,
             false,
         ),
         field_line(
+            "Keep native Russian locale (ru_RU.UTF-8)",
+            if state.answers.include_russian_locale {
+                "[x]"
+            } else {
+                "[ ]"
+            },
+            state.active_field_idx == 1,
+            false,
+        ),
+        field_line(
             "Keymap",
             &state.answers.keymap,
-            state.active_field_idx == 1,
+            state.active_field_idx == 2,
             false,
         ),
         field_line(
             "Timezone",
             &state.answers.timezone,
-            state.active_field_idx == 2,
+            state.active_field_idx == 3,
             false,
         ),
     ];
     let p = Paragraph::new(lines).block(
         Block::default()
-            .title("Step 1/5: Language, Keymap & Timezone")
+            .title("Step 1/6: Language (EN/RU), Keymap & Timezone")
             .borders(Borders::ALL),
     );
     f.render_widget(p, area);
 }
 
-fn render_disks(f: &mut Frame<'_>, area: ratatui::layout::Rect, state: &WizardState) {
+fn render_disks(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
     let items: Vec<ListItem<'_>> = if state.disks.is_empty() {
         vec![ListItem::new(format!(
             "No physical disks detected; using {}",
@@ -354,13 +656,13 @@ fn render_disks(f: &mut Frame<'_>, area: ratatui::layout::Rect, state: &WizardSt
     };
     let list = List::new(items).block(
         Block::default()
-            .title("Step 2/5: Target Disk (Whole Disk GPT)")
+            .title("Step 2/6: Target Disk (Whole Disk GPT)")
             .borders(Borders::ALL),
     );
     f.render_widget(list, area);
 }
 
-fn render_storage(f: &mut Frame<'_>, area: ratatui::layout::Rect, state: &WizardState) {
+fn render_storage(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
     let pass = state.answers.luks_passphrase.as_deref().unwrap_or("");
     let tpm_pin = state.answers.tpm2_pin.as_deref().unwrap_or("");
     let lines = vec![
@@ -429,13 +731,145 @@ fn render_storage(f: &mut Frame<'_>, area: ratatui::layout::Rect, state: &Wizard
     ];
     let p = Paragraph::new(lines).block(
         Block::default()
-            .title("Step 3/5: Btrfs, LUKS2, TPM2+PIN & Secure Boot")
+            .title("Step 3/6: Btrfs, LUKS2, TPM2+PIN & Secure Boot")
             .borders(Borders::ALL),
     );
     f.render_widget(p, area);
 }
 
-fn render_account(f: &mut Frame<'_>, area: ratatui::layout::Rect, state: &WizardState) {
+fn render_hardware_network(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!(
+            "Network: {}  (press W for Wi-Fi)",
+            state.network_status.active_summary
+        ),
+        Style::default().fg(if state.network_status.online {
+            Color::Green
+        } else {
+            Color::Gray
+        }),
+    )));
+    lines.push(Line::from(""));
+
+    for (idx, opt) in state.hw_options.iter().enumerate() {
+        let active = state.active_field_idx == idx;
+        let check = if opt.enabled { "[x]" } else { "[ ]" };
+        let nonfree = if opt.requires_nonfree {
+            " [nonfree]"
+        } else {
+            ""
+        };
+        let style = if active {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} {check} {}{nonfree} — {} ({})",
+                if active { ">" } else { " " },
+                opt.label,
+                opt.reason,
+                opt.packages.join(", ")
+            ),
+            style,
+        )));
+    }
+
+    lines.push(Line::from(""));
+    let online_idx = hw_online_idx(state);
+    lines.push(field_line(
+        "Allow online repositories for extra/rare packages",
+        if state.answers.enable_online_repos {
+            "[x]"
+        } else {
+            "[ ]"
+        },
+        state.active_field_idx == online_idx,
+        false,
+    ));
+    lines.push(field_line(
+        "Extra packages (space-separated, optional)",
+        &state.extra_packages_input,
+        state.active_field_idx == online_idx + 1,
+        false,
+    ));
+
+    let p = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+        Block::default()
+            .title("Step 4/6: Detected Hardware Drivers & Optional Network")
+            .borders(Borders::ALL),
+    );
+    f.render_widget(p, area);
+}
+
+fn hw_online_idx(state: &WizardState) -> usize {
+    state.hw_options.len()
+}
+
+fn render_wifi_modal(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
+    let popup = Rect {
+        x: area.width / 8,
+        y: area.height / 6,
+        width: (area.width * 3) / 4,
+        height: (area.height * 2) / 3,
+    };
+    f.render_widget(Clear, popup);
+
+    let mut lines = Vec::new();
+    if state.wifi_entering_password {
+        let ssid = state
+            .wifi_networks
+            .get(state.selected_wifi_idx)
+            .map(|n| n.ssid.as_str())
+            .unwrap_or("");
+        lines.push(Line::from(format!("Connect to Wi-Fi: {ssid}")));
+        lines.push(Line::from(format!(
+            "Password: {}",
+            "*".repeat(state.wifi_password.len())
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from("Enter = connect  •  Esc = cancel"));
+    } else if state.wifi_networks.is_empty() {
+        lines.push(Line::from("No Wi-Fi networks found. Press Esc to close."));
+    } else {
+        for (i, net) in state.wifi_networks.iter().enumerate() {
+            let active = i == state.selected_wifi_idx;
+            let mark = if active { ">" } else { " " };
+            let used = if net.in_use { " [connected]" } else { "" };
+            let style = if active {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "{mark} {:3}%  {:10}  {}{used}",
+                    net.signal, net.security, net.ssid
+                ),
+                style,
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            "Up/Down = choose  •  Enter = connect  •  Esc = close",
+        ));
+    }
+
+    let p = Paragraph::new(lines).block(
+        Block::default()
+            .title("Wi-Fi Networks (nmcli)")
+            .borders(Borders::ALL),
+    );
+    f.render_widget(p, popup);
+}
+
+fn render_account(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
     let lines = vec![
         field_line(
             "Hostname",
@@ -458,42 +892,52 @@ fn render_account(f: &mut Frame<'_>, area: ratatui::layout::Rect, state: &Wizard
     ];
     let p = Paragraph::new(lines).block(
         Block::default()
-            .title("Step 4/5: User & Hostname")
+            .title("Step 5/6: User & Hostname")
             .borders(Borders::ALL),
     );
     f.render_widget(p, area);
 }
 
-fn render_review(f: &mut Frame<'_>, area: ratatui::layout::Rect, state: &WizardState) {
+fn render_review(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
     let plan = build_install_plan(&state.answers);
     let subvols: Vec<String> = plan.subvolumes.iter().map(|s| s.name.clone()).collect();
+    let hw_pkgs = if state.answers.extra_packages.is_empty() {
+        "none (base desktop image only)".to_string()
+    } else {
+        state.answers.extra_packages.join(", ")
+    };
     let lines = vec![
+        Line::from(format!(
+            "Source: {} (online repos: {})",
+            if state.has_btrfs_image {
+                "Pre-built Offline Btrfs Image (conchy-root.sfs)"
+            } else {
+                "XBPS Repository"
+            },
+            state.answers.enable_online_repos
+        )),
         Line::from(format!(
             "Disk: {} (ESP={} Root={})",
             state.answers.disk.display(),
             plan.esp_partition.display(),
             plan.root_partition.display()
         )),
-        Line::from(format!("Encryption (LUKS2): {}", plan.encrypt_luks)),
+        Line::from(format!(
+            "Encryption (LUKS2): {}  •  TPM2: {}  •  Secure Boot: {}",
+            plan.encrypt_luks, plan.enable_tpm2, plan.enable_secure_boot
+        )),
         Line::from(format!("Btrfs Subvolumes: {}", subvols.join(", "))),
         Line::from(format!(
             "Hibernation @swap: {} ({} MiB)",
             plan.enable_hibernation, plan.swap_size_mib
         )),
+        Line::from(format!("Hardware / Extra delta packages: {hw_pkgs}")),
         Line::from(format!(
-            "Snapper configs: root{}",
-            if plan.enable_home_snapshots {
-                " + home"
-            } else {
-                ""
-            }
-        )),
-        Line::from("Bootloader: Limine UEFI (/boot/EFI/limine)"),
-        Line::from(format!(
-            "User: {}@{}  Locale: {}  TZ: {}",
+            "User: {}@{}  •  Locale: {} (ru_RU={})  •  TZ: {}",
             state.answers.username,
             state.answers.hostname,
             state.answers.locale,
+            state.answers.include_russian_locale,
             state.answers.timezone
         )),
         Line::from(""),
@@ -506,20 +950,52 @@ fn render_review(f: &mut Frame<'_>, area: ratatui::layout::Rect, state: &WizardS
     ];
     let p = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
         Block::default()
-            .title("Step 5/5: Review & Confirm")
+            .title("Step 6/6: Review & Confirm")
             .borders(Borders::ALL),
     );
     f.render_widget(p, area);
 }
 
-fn render_progress(f: &mut Frame<'_>, area: ratatui::layout::Rect, state: &WizardState) {
+fn render_progress(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
     let title = if state.step == WizardStep::Done {
         "Installation Complete (press Enter or q to exit)"
     } else {
         "Installing Conchy OS..."
     };
-    let tail_start = state.logs.len().saturating_sub(18);
-    let lines: Vec<Line<'_>> = state.logs[tail_start..]
+
+    if let Some(sp) = state.stream_progress {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(3), Constraint::Min(6)])
+            .split(area);
+        let pct = ((sp.bytes_written as f64 / sp.total_bytes.max(1) as f64) * 100.0)
+            .clamp(0.0, 100.0) as u16;
+        let label = format!(
+            "Btrfs Image: {pct}%  ({:.0} / {:.0} MiB • {:.0} MiB/s)",
+            sp.bytes_written as f64 / (1024.0 * 1024.0),
+            sp.total_bytes as f64 / (1024.0 * 1024.0),
+            sp.mib_per_sec
+        );
+        let gauge = Gauge::default()
+            .block(
+                Block::default()
+                    .title("Streaming Root Image")
+                    .borders(Borders::ALL),
+            )
+            .gauge_style(Style::default().fg(Color::Cyan))
+            .percent(pct)
+            .label(label);
+        f.render_widget(gauge, split[0]);
+        render_log_box(f, split[1], title, &state.logs);
+    } else {
+        render_log_box(f, area, title, &state.logs);
+    }
+}
+
+fn render_log_box(f: &mut Frame<'_>, area: Rect, title: &str, logs: &[String]) {
+    let max_lines = area.height.saturating_sub(2) as usize;
+    let tail_start = logs.len().saturating_sub(max_lines.max(1));
+    let lines: Vec<Line<'_>> = logs[tail_start..]
         .iter()
         .map(|s| Line::from(s.as_str()))
         .collect();
@@ -544,16 +1020,31 @@ mod tests {
             size_bytes: 20 * 1024 * 1024 * 1024,
             model: "VirtIO".into(),
         }];
-        let mut st = WizardState::new(disks, true, None);
+        let mut st = WizardState::new(
+            disks,
+            vec![HardwarePackageOption {
+                id: "intel-ucode".into(),
+                label: "Intel CPU Microcode".into(),
+                reason: "Intel CPU detected".into(),
+                packages: vec!["intel-ucode".into()],
+                enabled: true,
+                requires_nonfree: true,
+            }],
+            true,
+            NetworkStatus::default(),
+            true,
+            None,
+        );
         st.answers.password = "pw".into();
-        let backend = TestBackend::new(90, 24);
+        let backend = TestBackend::new(100, 28);
         let mut terminal = Terminal::new(backend).unwrap();
 
-        for _ in 0..5 {
+        for _ in 0..7 {
             terminal.draw(|f| render(f, &st)).unwrap();
             st.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         }
         assert_eq!(st.step, WizardStep::Installing);
         assert!(st.start_install_requested);
+        assert_eq!(st.answers.extra_packages, vec!["intel-ucode".to_string()]);
     }
 }

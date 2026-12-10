@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -7,8 +8,18 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 
-use crate::answers::InstallAnswers;
+use crate::answers::{InstallAnswers, InstallSource};
+use crate::media::{
+    MediaVerifyState, StreamProgress, discover_live_media, generate_fresh_uuid,
+    stream_image_to_device, verify_live_media,
+};
 use crate::plan::{InstallPlan, build_install_plan, render_target_configs};
+
+#[derive(Debug, Clone)]
+pub enum InstallEvent {
+    Step(String),
+    StreamProgress(StreamProgress),
+}
 
 pub struct InstallLogger {
     file: File,
@@ -74,6 +85,22 @@ pub fn execute_install<F>(
 where
     F: FnMut(&str),
 {
+    execute_install_with_events(answers, dry_run, |ev| {
+        if let InstallEvent::Step(msg) = ev {
+            progress(&msg);
+        }
+    })
+}
+
+/// Runs the full installation plan, emitting structured step and streaming progress events.
+pub fn execute_install_with_events<F>(
+    answers: &InstallAnswers,
+    dry_run: bool,
+    mut on_event: F,
+) -> Result<InstallPlan>
+where
+    F: FnMut(InstallEvent),
+{
     answers.validate()?;
     let plan = build_install_plan(answers);
     let mut logger = InstallLogger::open(&answers.log_path)?;
@@ -82,13 +109,30 @@ where
         ($msg:expr) => {{
             let msg_s: &str = $msg;
             logger.line(msg_s);
-            progress(msg_s);
+            on_event(InstallEvent::Step(msg_s.to_string()));
         }};
     }
 
+    let live_media = discover_live_media();
+    let use_image_deploy = match answers.install_source {
+        InstallSource::Image => {
+            if live_media.is_none() {
+                bail!("install_source=image requested, but conchy-root.sfs was not found on media");
+            }
+            true
+        }
+        InstallSource::Xbps => false,
+        InstallSource::Auto => live_media.is_some(),
+    };
+
     step!(&format!(
-        "Starting Conchy OS installation on {} (LUKS2={}, hibernation={} MiB, home_snap={})",
+        "Starting Conchy OS installation on {} (mode={}, LUKS2={}, hibernation={} MiB, home_snap={})",
         answers.disk.display(),
+        if use_image_deploy {
+            "btrfs-image"
+        } else {
+            "xbps"
+        },
         plan.encrypt_luks,
         plan.swap_size_mib,
         plan.enable_home_snapshots
@@ -117,6 +161,27 @@ where
 
     if !answers.disk.exists() {
         bail!("target block device {} not found", answers.disk.display());
+    }
+
+    // Pre-flight media integrity check BEFORE touching the user's disk.
+    if use_image_deploy
+        && !answers.skip_media_verify
+        && let Some(media) = &live_media
+        && media.sha256sums.is_some()
+    {
+        step!("Verifying install media SHA-256 checksums before touching disk");
+        match verify_live_media(media) {
+            MediaVerifyState::Verified { checked_files } => {
+                step!(&format!(
+                    "Install media verified cleanly ({checked_files} files)"
+                ));
+            }
+            MediaVerifyState::NotApplicable => {}
+            MediaVerifyState::Verifying => {}
+            MediaVerifyState::Failed(err) => {
+                bail!("Pre-flight media verification failed (disk untouched): {err}");
+            }
+        }
     }
 
     let mut guard = CleanupGuard {
@@ -202,62 +267,143 @@ where
         None
     };
 
-    step!("Formatting Btrfs filesystem and creating flat subvolumes");
-    run_checked(
-        "mkfs.btrfs",
-        &[
-            "-f",
-            "-L",
-            "CONCHY_BTRFS",
-            &plan.btrfs_device.to_string_lossy(),
-        ],
-        &mut logger,
-    )?;
-    let btrfs_uuid = blkid_uuid(&plan.btrfs_device)?;
-    let esp_uuid = blkid_uuid(&plan.esp_partition)?;
-
     let top_mount = PathBuf::from("/tmp/conchy-btrfs-top");
-    fs::create_dir_all(&top_mount)?;
-    run_checked(
-        "mount",
-        &[
-            "-o",
-            "subvolid=5",
-            &plan.btrfs_device.to_string_lossy(),
-            &top_mount.to_string_lossy(),
-        ],
-        &mut logger,
-    )?;
-
-    for sub in &plan.subvolumes {
-        let sub_path = top_mount.join(&sub.name);
+    let btrfs_uuid = if use_image_deploy {
+        let media = live_media
+            .as_ref()
+            .context("conchy-root.sfs disappeared during installation")?;
+        let sfs_mount = PathBuf::from("/tmp/conchy-root-sfs");
+        fs::create_dir_all(&sfs_mount)?;
+        step!("Mounting pre-built Btrfs root image (conchy-root.sfs)");
         run_checked(
-            "btrfs",
-            &["subvolume", "create", &sub_path.to_string_lossy()],
+            "mount",
+            &[
+                "-o",
+                "ro,loop",
+                &media.root_sfs.to_string_lossy(),
+                &sfs_mount.to_string_lossy(),
+            ],
             &mut logger,
         )?;
-    }
+        guard.mount_points.push(sfs_mount.clone());
 
-    // Create mountpoint dirs inside @ so mounting child subvolumes works immediately.
-    let at_dir = top_mount.join("@");
-    for rel in [
-        "boot",
-        "home",
-        ".snapshots",
-        "var/log",
-        "var/cache",
-        "swap",
-        "dev",
-        "proc",
-        "sys",
-        "tmp",
-        "var/tmp",
-    ] {
-        fs::create_dir_all(at_dir.join(rel))?;
-    }
-    fs::set_permissions(at_dir.join("tmp"), fs::Permissions::from_mode(0o1777))?;
-    fs::set_permissions(at_dir.join("var/tmp"), fs::Permissions::from_mode(0o1777))?;
-    run_checked("umount", &[&top_mount.to_string_lossy()], &mut logger)?;
+        let raw_img = sfs_mount.join("LiveOS/rootfs.img");
+        if !raw_img.is_file() {
+            bail!(
+                "pre-built Btrfs image missing inside {}: expected LiveOS/rootfs.img",
+                media.root_sfs.display()
+            );
+        }
+
+        step!("Streaming pre-built Btrfs image onto target partition");
+        let written = stream_image_to_device(&raw_img, &plan.btrfs_device, |sp| {
+            on_event(InstallEvent::StreamProgress(sp));
+        })?;
+        step!(&format!(
+            "Streamed {:.1} MiB to {}",
+            written as f64 / (1024.0 * 1024.0),
+            plan.btrfs_device.display()
+        ));
+
+        // Unmount squashfs before tuning Btrfs.
+        let _ = run_cmd("umount", &[&sfs_mount.to_string_lossy()], &mut logger);
+        guard.mount_points.retain(|p| p != &sfs_mount);
+
+        // Assign a fresh Btrfs fsid BEFORE first mount so the kernel never collides
+        // with a loop-mounted Live image when installing from "Just Try" mode.
+        step!("Assigning fresh Btrfs UUID and expanding filesystem to fill partition");
+        let fresh_uuid = generate_fresh_uuid()?;
+        run_checked(
+            "btrfstune",
+            &[
+                "-f",
+                "-U",
+                &fresh_uuid,
+                &plan.btrfs_device.to_string_lossy(),
+            ],
+            &mut logger,
+        )?;
+        let _ = run_cmd("udevadm", &["settle"], &mut logger);
+
+        fs::create_dir_all(&top_mount)?;
+        run_checked(
+            "mount",
+            &[
+                "-o",
+                "subvolid=5",
+                &plan.btrfs_device.to_string_lossy(),
+                &top_mount.to_string_lossy(),
+            ],
+            &mut logger,
+        )?;
+        // Restore flat top-level subvolid=5 as default (required by snapper + rollback).
+        run_checked(
+            "btrfs",
+            &[
+                "subvolume",
+                "set-default",
+                "5",
+                &top_mount.to_string_lossy(),
+            ],
+            &mut logger,
+        )?;
+        run_checked(
+            "btrfs",
+            &["filesystem", "resize", "max", &top_mount.to_string_lossy()],
+            &mut logger,
+        )?;
+        for sub in &plan.subvolumes {
+            let sub_path = top_mount.join(&sub.name);
+            if !sub_path.exists() {
+                run_checked(
+                    "btrfs",
+                    &["subvolume", "create", &sub_path.to_string_lossy()],
+                    &mut logger,
+                )?;
+            }
+        }
+        ensure_at_mountpoints(&top_mount.join("@"))?;
+        run_checked("umount", &[&top_mount.to_string_lossy()], &mut logger)?;
+        blkid_uuid(&plan.btrfs_device)?
+    } else {
+        step!("Formatting Btrfs filesystem and creating flat subvolumes");
+        run_checked(
+            "mkfs.btrfs",
+            &[
+                "-f",
+                "-L",
+                "CONCHY_BTRFS",
+                &plan.btrfs_device.to_string_lossy(),
+            ],
+            &mut logger,
+        )?;
+        let uuid = blkid_uuid(&plan.btrfs_device)?;
+
+        fs::create_dir_all(&top_mount)?;
+        run_checked(
+            "mount",
+            &[
+                "-o",
+                "subvolid=5",
+                &plan.btrfs_device.to_string_lossy(),
+                &top_mount.to_string_lossy(),
+            ],
+            &mut logger,
+        )?;
+
+        for sub in &plan.subvolumes {
+            let sub_path = top_mount.join(&sub.name);
+            run_checked(
+                "btrfs",
+                &["subvolume", "create", &sub_path.to_string_lossy()],
+                &mut logger,
+            )?;
+        }
+        ensure_at_mountpoints(&top_mount.join("@"))?;
+        run_checked("umount", &[&top_mount.to_string_lossy()], &mut logger)?;
+        uuid
+    };
+    let esp_uuid = blkid_uuid(&plan.esp_partition)?;
 
     step!("Mounting target subvolumes and ESP");
     fs::create_dir_all(&answers.root_mount)?;
@@ -336,34 +482,75 @@ where
         None
     };
 
-    step!("Installing packages via xbps-install into target root");
-    let keys_dst = answers.root_mount.join("var/db/xbps/keys");
-    fs::create_dir_all(&keys_dst)?;
-    if let Ok(entries) = fs::read_dir("/var/db/xbps/keys") {
-        for e in entries.flatten() {
-            if e.path().is_file() {
-                let _ = fs::copy(e.path(), keys_dst.join(e.file_name()));
+    if use_image_deploy {
+        // Restore stashed kernel images from @/usr/lib/conchy/boot-stash onto the FAT32 ESP.
+        let stash_dir = answers.root_mount.join("usr/lib/conchy/boot-stash");
+        if stash_dir.is_dir() {
+            step!("Copying pre-built kernel files onto EFI System Partition");
+            for entry in fs::read_dir(&stash_dir)? {
+                let entry = entry?;
+                let src = entry.path();
+                if src.is_file() {
+                    fs::copy(&src, boot_mount.join(entry.file_name()))?;
+                }
+            }
+            let _ = fs::remove_dir_all(&stash_dir);
+        }
+
+        // Compute hardware/extra package delta against packages already baked into the image.
+        let mut requested = answers.packages.clone();
+        for extra in &answers.extra_packages {
+            if !requested.contains(extra) {
+                requested.push(extra.clone());
             }
         }
-    }
+        let installed = query_installed_packages(&answers.root_mount);
+        let delta = filter_missing_packages(&requested, &installed);
 
-    let repos = resolve_repositories(&answers.repositories);
-    let mut xbps_args: Vec<String> = vec![
-        "-Sy".into(),
-        "-r".into(),
-        answers.root_mount.to_string_lossy().into_owned(),
-    ];
-    if let Some(cache) = &answers.xbps_cachedir {
-        xbps_args.push("-c".into());
-        xbps_args.push(cache.to_string_lossy().into_owned());
+        if !delta.is_empty() {
+            step!(&format!(
+                "Installing {} delta packages ({})",
+                delta.len(),
+                delta.join(", ")
+            ));
+            copy_host_xbps_keys(&answers.root_mount)?;
+            let repos = resolve_repositories(
+                &answers.repositories,
+                live_media.as_ref().and_then(|m| m.local_repo.as_deref()),
+                answers.enable_online_repos,
+            );
+            run_xbps_install(
+                &answers.root_mount,
+                answers.xbps_cachedir.as_deref(),
+                &repos,
+                &delta,
+                &mut logger,
+            )?;
+        } else {
+            step!("All requested packages are already present in the Btrfs image (0 delta)");
+        }
+    } else {
+        step!("Installing packages via xbps-install into target root");
+        copy_host_xbps_keys(&answers.root_mount)?;
+        let mut all_pkgs = answers.packages.clone();
+        for extra in &answers.extra_packages {
+            if !all_pkgs.contains(extra) {
+                all_pkgs.push(extra.clone());
+            }
+        }
+        let repos = resolve_repositories(
+            &answers.repositories,
+            live_media.as_ref().and_then(|m| m.local_repo.as_deref()),
+            true,
+        );
+        run_xbps_install(
+            &answers.root_mount,
+            answers.xbps_cachedir.as_deref(),
+            &repos,
+            &all_pkgs,
+            &mut logger,
+        )?;
     }
-    for r in &repos {
-        xbps_args.push("-R".into());
-        xbps_args.push(r.clone());
-    }
-    xbps_args.extend(answers.packages.iter().cloned());
-    let arg_refs: Vec<&str> = xbps_args.iter().map(String::as_str).collect();
-    run_checked("xbps-install", &arg_refs, &mut logger)?;
 
     step!("Mounting chroot API filesystems");
     for (src, fstype, rel, bind) in [
@@ -456,7 +643,11 @@ where
         &localtime,
     );
 
-    enable_libc_locale(&answers.root_mount, &answers.locale)?;
+    configure_libc_locales(
+        &answers.root_mount,
+        &answers.locale,
+        answers.include_russian_locale,
+    )?;
 
     fs::create_dir_all(answers.root_mount.join("etc/conf.d"))?;
     fs::write(
@@ -522,26 +713,59 @@ where
     )?;
 
     let root_str = answers.root_mount.to_string_lossy().into_owned();
-    let _ = run_cmd(
-        "chroot",
-        &[&root_str, "/usr/bin/xbps-reconfigure", "-f", "base-files"],
-        &mut logger,
-    );
-    let _ = run_cmd(
-        "chroot",
-        &[
-            &root_str,
-            "/usr/bin/xbps-reconfigure",
-            "-f",
-            "glibc-locales",
-        ],
-        &mut logger,
-    );
-    let _ = run_cmd(
-        "chroot",
-        &[&root_str, "/usr/bin/xbps-reconfigure", "-fa"],
-        &mut logger,
-    );
+    if use_image_deploy {
+        if needs_locale_regen(&answers.locale, answers.include_russian_locale) {
+            step!("Regenerating glibc locales for selected language configuration");
+            let _ = run_cmd(
+                "chroot",
+                &[
+                    &root_str,
+                    "/usr/bin/xbps-reconfigure",
+                    "-f",
+                    "glibc-locales",
+                ],
+                &mut logger,
+            );
+        }
+        // Generate the host-only zstd initramfs directly instead of reconfiguring 600+ packages.
+        step!(&format!(
+            "Generating host-only zstd initramfs for kernel {kernel_version}"
+        ));
+        let initrd_target = format!("/boot/initramfs-{kernel_version}.img");
+        run_checked(
+            "chroot",
+            &[
+                &root_str,
+                "/usr/bin/dracut",
+                "--force",
+                "--kver",
+                &kernel_version,
+                &initrd_target,
+            ],
+            &mut logger,
+        )?;
+    } else {
+        let _ = run_cmd(
+            "chroot",
+            &[&root_str, "/usr/bin/xbps-reconfigure", "-f", "base-files"],
+            &mut logger,
+        );
+        let _ = run_cmd(
+            "chroot",
+            &[
+                &root_str,
+                "/usr/bin/xbps-reconfigure",
+                "-f",
+                "glibc-locales",
+            ],
+            &mut logger,
+        );
+        let _ = run_cmd(
+            "chroot",
+            &[&root_str, "/usr/bin/xbps-reconfigure", "-fa"],
+            &mut logger,
+        );
+    }
 
     let user_cmd = format!(
         "PATH=/usr/sbin:/usr/bin:/sbin:/bin; \
@@ -692,40 +916,183 @@ fn is_uefi_secure_boot_active() -> bool {
         .is_some_and(|b| b != 0)
 }
 
-fn resolve_repositories(configured: &[String]) -> Vec<String> {
+fn ensure_at_mountpoints(at_dir: &Path) -> Result<()> {
+    for rel in [
+        "boot",
+        "home",
+        ".snapshots",
+        "var/log",
+        "var/cache",
+        "swap",
+        "dev",
+        "proc",
+        "sys",
+        "tmp",
+        "var/tmp",
+    ] {
+        fs::create_dir_all(at_dir.join(rel))?;
+    }
+    fs::set_permissions(at_dir.join("tmp"), fs::Permissions::from_mode(0o1777))?;
+    fs::set_permissions(at_dir.join("var/tmp"), fs::Permissions::from_mode(0o1777))?;
+    Ok(())
+}
+
+fn copy_host_xbps_keys(root_mount: &Path) -> Result<()> {
+    let keys_dst = root_mount.join("var/db/xbps/keys");
+    fs::create_dir_all(&keys_dst)?;
+    if let Ok(entries) = fs::read_dir("/var/db/xbps/keys") {
+        for e in entries.flatten() {
+            if e.path().is_file() {
+                let _ = fs::copy(e.path(), keys_dst.join(e.file_name()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn query_installed_packages(root_mount: &Path) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let Ok(out) = Command::new("xbps-query")
+        .args(["-r", &root_mount.to_string_lossy(), "-l"])
+        .output()
+    else {
+        return set;
+    };
+    if !out.status.success() {
+        return set;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(pkgver) = line.split_whitespace().nth(1)
+            && let Some(name) = strip_xbps_version(pkgver)
+        {
+            set.insert(name.to_string());
+        }
+    }
+    set
+}
+
+fn strip_xbps_version(pkgver: &str) -> Option<&str> {
+    let idx = pkgver.rfind('-')?;
+    (idx > 0).then_some(&pkgver[..idx])
+}
+
+pub(crate) fn filter_missing_packages(
+    requested: &[String],
+    installed: &HashSet<String>,
+) -> Vec<String> {
+    let mut delta = Vec::new();
+    for pkg in requested {
+        if !installed.contains(pkg) && !delta.contains(pkg) {
+            delta.push(pkg.clone());
+        }
+    }
+    delta
+}
+
+fn run_xbps_install(
+    root_mount: &Path,
+    cachedir: Option<&Path>,
+    repos: &[String],
+    packages: &[String],
+    logger: &mut InstallLogger,
+) -> Result<()> {
+    let mut xbps_args: Vec<String> = vec![
+        "-Sy".into(),
+        "-r".into(),
+        root_mount.to_string_lossy().into_owned(),
+    ];
+    if let Some(cache) = cachedir {
+        xbps_args.push("-c".into());
+        xbps_args.push(cache.to_string_lossy().into_owned());
+    }
+    for r in repos {
+        xbps_args.push("-R".into());
+        xbps_args.push(r.clone());
+    }
+    xbps_args.extend(packages.iter().cloned());
+    let arg_refs: Vec<&str> = xbps_args.iter().map(String::as_str).collect();
+    run_checked("xbps-install", &arg_refs, logger)
+}
+
+fn resolve_repositories(
+    configured: &[String],
+    discovered_local_repo: Option<&Path>,
+    allow_online_fallback: bool,
+) -> Vec<String> {
     if !configured.is_empty() {
         return configured.to_vec();
     }
     let mut repos = Vec::new();
+    if let Some(local) = discovered_local_repo {
+        repos.push(local.to_string_lossy().into_owned());
+    }
     for local in [
+        "/run/initramfs/live/LiveOS/conchy-repo",
         "/var/cache/conchy-repo",
         "/opt/conchy/repo",
         "/run/initramfs/live/conchy-repo",
     ] {
-        if Path::new(local).is_dir() {
-            repos.push(local.to_string());
+        let s = local.to_string();
+        if Path::new(local).is_dir() && !repos.contains(&s) {
+            repos.push(s);
         }
     }
-    if repos.is_empty() {
-        repos.push("https://conchy-os.github.io/conchy-packages/x86_64".into());
-        repos.push("https://repo-default.voidlinux.org/current".into());
+    if allow_online_fallback || repos.is_empty() {
+        for online in [
+            "https://conchy-os.github.io/conchy-packages/x86_64",
+            "https://repo-default.voidlinux.org/current",
+            "https://repo-default.voidlinux.org/current/nonfree",
+        ] {
+            let s = online.to_string();
+            if !repos.contains(&s) {
+                repos.push(s);
+            }
+        }
     }
     repos
 }
 
-fn enable_libc_locale(root_mount: &Path, locale: &str) -> Result<()> {
+/// Returns `false` when the selected locale configuration matches the locales
+/// pre-generated in `conchy-root.img` (`en_US.UTF-8` + `ru_RU.UTF-8`).
+pub(crate) fn needs_locale_regen(locale: &str, include_russian_locale: bool) -> bool {
+    let is_en = locale.starts_with("en_US");
+    let is_ru = locale.starts_with("ru_RU");
+    if is_ru {
+        return false;
+    }
+    if is_en && include_russian_locale {
+        return false;
+    }
+    true
+}
+
+fn configure_libc_locales(
+    root_mount: &Path,
+    locale: &str,
+    include_russian_locale: bool,
+) -> Result<()> {
     let locales_file = root_mount.join("etc/default/libc-locales");
     if !locales_file.is_file() {
         return Ok(());
     }
     let base = locale.split('.').next().unwrap_or(locale);
+    let keep_ru = include_russian_locale || locale.starts_with("ru_RU");
     let content = fs::read_to_string(&locales_file)?;
     let updated: Vec<String> = content
         .lines()
         .map(|l| {
             let trimmed = l.trim_start_matches('#').trim_start();
-            if trimmed.starts_with(locale) || trimmed.starts_with(base) {
+            if trimmed.starts_with("en_US.UTF-8")
+                || trimmed.starts_with(locale)
+                || trimmed.starts_with(base)
+            {
                 trimmed.to_string()
+            } else if trimmed.starts_with("ru_RU.UTF-8") {
+                if keep_ru {
+                    trimmed.to_string()
+                } else {
+                    format!("#{trimmed}")
+                }
             } else {
                 l.to_string()
             }
@@ -846,4 +1213,68 @@ fn run_with_stdin(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn filters_only_uninstalled_delta_packages() {
+        let mut installed = HashSet::new();
+        installed.insert("conchy-desktop".to_string());
+        installed.insert("limine".to_string());
+        installed.insert("linux".to_string());
+
+        let requested = vec![
+            "conchy-desktop".into(),
+            "intel-ucode".into(),
+            "nvidia".into(),
+            "intel-ucode".into(),
+        ];
+        assert_eq!(
+            filter_missing_packages(&requested, &installed),
+            vec!["intel-ucode".to_string(), "nvidia".to_string()]
+        );
+    }
+
+    #[test]
+    fn strips_xbps_package_versions() {
+        assert_eq!(
+            strip_xbps_version("conchy-desktop-20261210_1"),
+            Some("conchy-desktop")
+        );
+        assert_eq!(
+            strip_xbps_version("nvidia-dkms-565.77_1"),
+            Some("nvidia-dkms")
+        );
+        assert_eq!(strip_xbps_version("linux-6.18_1"), Some("linux"));
+    }
+
+    #[test]
+    fn skips_locale_regen_for_prebuilt_en_and_ru() {
+        assert!(!needs_locale_regen("en_US.UTF-8", true));
+        assert!(!needs_locale_regen("ru_RU.UTF-8", true));
+        assert!(!needs_locale_regen("ru_RU.UTF-8", false));
+        assert!(needs_locale_regen("en_US.UTF-8", false));
+        assert!(needs_locale_regen("de_DE.UTF-8", true));
+    }
+
+    #[test]
+    fn toggles_russian_locale_cleanly() {
+        let tmp = tempdir().unwrap();
+        let etc_def = tmp.path().join("etc/default");
+        fs::create_dir_all(&etc_def).unwrap();
+        fs::write(
+            etc_def.join("libc-locales"),
+            "#en_US.UTF-8 UTF-8\nru_RU.UTF-8 UTF-8\n#de_DE.UTF-8 UTF-8\n",
+        )
+        .unwrap();
+
+        configure_libc_locales(tmp.path(), "en_US.UTF-8", false).unwrap();
+        let after = fs::read_to_string(etc_def.join("libc-locales")).unwrap();
+        assert!(after.contains("en_US.UTF-8 UTF-8\n"));
+        assert!(after.contains("#ru_RU.UTF-8 UTF-8\n"));
+    }
 }

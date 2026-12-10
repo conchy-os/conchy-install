@@ -2,11 +2,17 @@ mod ui;
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
-use conchy_install_core::{InstallAnswers, execute_install, list_block_disks};
+use conchy_install_core::{
+    InstallAnswers, InstallEvent, MediaVerifyState, check_network_status, connect_wifi,
+    discover_live_media, execute_install, list_block_disks, probe_hardware,
+    recommended_hardware_options, scan_wifi_networks, trigger_kexec_just_try, verify_live_media,
+};
 use crossterm::event::{self, Event};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -36,6 +42,11 @@ struct Cli {
     /// Override installation log output file
     #[arg(long)]
     log: Option<PathBuf>,
+}
+
+enum WorkerMsg {
+    Event(InstallEvent),
+    Finished(Result<(), String>),
 }
 
 fn main() -> Result<()> {
@@ -83,28 +94,137 @@ fn run_tui_loop(
     log_path: Option<PathBuf>,
 ) -> Result<()> {
     let disks = list_block_disks();
-    let mut state = WizardState::new(disks, dry_run, log_path);
+    let probe = probe_hardware();
+    let hw_options = recommended_hardware_options(&probe);
+    let live_media = discover_live_media();
+    let net_status = check_network_status();
+
+    let mut state = WizardState::new(
+        disks,
+        hw_options,
+        live_media.is_some(),
+        net_status,
+        dry_run,
+        log_path,
+    );
+
+    // Spawn background media SHA-256 verification (also warms page cache while user navigates).
+    let verify_rx: Option<Receiver<MediaVerifyState>> =
+        if let Some(media) = live_media.filter(|m| m.sha256sums.is_some()) {
+            state.media_verify = MediaVerifyState::Verifying;
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let verdict = verify_live_media(&media);
+                let _ = tx.send(verdict);
+            });
+            Some(rx)
+        } else {
+            None
+        };
+
+    let mut install_rx: Option<Receiver<WorkerMsg>> = None;
 
     loop {
+        if let Some(rx) = &verify_rx
+            && let Ok(verdict) = rx.try_recv()
+        {
+            state.media_verify = verdict;
+        }
+
+        if let Some(rx) = &install_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    WorkerMsg::Event(InstallEvent::Step(line)) => {
+                        state.logs.push(line);
+                    }
+                    WorkerMsg::Event(InstallEvent::StreamProgress(sp)) => {
+                        state.stream_progress = Some(sp);
+                    }
+                    WorkerMsg::Finished(Ok(())) => {
+                        state
+                            .logs
+                            .push("Installation finished cleanly. Reboot when ready.".into());
+                        state.step = WizardStep::Done;
+                    }
+                    WorkerMsg::Finished(Err(err)) => {
+                        state.status_error = Some(err.clone());
+                        state.logs.push(format!("FAILED: {err}"));
+                        state.step = WizardStep::Done;
+                    }
+                }
+            }
+            if state.step == WizardStep::Done {
+                install_rx = None;
+            }
+        }
+
         terminal.draw(|f| render(f, &state))?;
+
+        if state.just_try_requested {
+            state.just_try_requested = false;
+            disable_raw_mode()?;
+            execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+            terminal.show_cursor()?;
+            match trigger_kexec_just_try() {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    enable_raw_mode()?;
+                    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+                    state.status_error = Some(format!(
+                        "Just Try (kexec) failed — use GRUB menu 'Try Conchy OS Live': {err}"
+                    ));
+                }
+            }
+        }
+
+        if state.wifi_scan_requested {
+            state.wifi_scan_requested = false;
+            match scan_wifi_networks() {
+                Ok(nets) => {
+                    state.wifi_networks = nets;
+                    state.selected_wifi_idx = 0;
+                    state.wifi_modal_open = true;
+                    state.status_error = None;
+                }
+                Err(err) => {
+                    state.status_error = Some(err.to_string());
+                }
+            }
+        }
+
+        if let Some((ssid, pass)) = state.wifi_connect_requested.take() {
+            match connect_wifi(&ssid, &pass) {
+                Ok(()) => {
+                    state.network_status = check_network_status();
+                    state.wifi_modal_open = false;
+                    state.wifi_password.clear();
+                    state.status_error = None;
+                }
+                Err(err) => {
+                    state.status_error = Some(err.to_string());
+                }
+            }
+        }
 
         if state.start_install_requested {
             state.start_install_requested = false;
-            let answers = state.answers.clone();
-            let mut logs = Vec::new();
-            let result = execute_install(&answers, state.dry_run, |msg| {
-                logs.push(msg.to_string());
-            });
-            state.logs.extend(logs);
-            if let Err(err) = result {
-                state.status_error = Some(err.to_string());
-                state.logs.push(format!("FAILED: {err}"));
-            } else {
-                state
-                    .logs
-                    .push("Installation finished cleanly. Reboot when ready.".into());
+            state.prepare_answers_for_install();
+            let mut answers = state.answers.clone();
+            // Skip duplicate verification if background thread already verified cleanly.
+            if matches!(state.media_verify, MediaVerifyState::Verified { .. }) {
+                answers.skip_media_verify = true;
             }
-            state.step = WizardStep::Done;
+            let dry = state.dry_run;
+            let (tx, rx) = mpsc::channel();
+            install_rx = Some(rx);
+            thread::spawn(move || {
+                let res = conchy_install_core::execute_install_with_events(&answers, dry, |ev| {
+                    let _ = tx.send(WorkerMsg::Event(ev));
+                });
+                let _ = tx.send(WorkerMsg::Finished(
+                    res.map(|_| ()).map_err(|e| e.to_string()),
+                ));
+            });
             continue;
         }
 

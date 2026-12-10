@@ -28,9 +28,23 @@ pub fn default_base_packages() -> Vec<String> {
     .collect()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallSource {
+    /// Use pre-built Btrfs image (`conchy-root.sfs`) if present on ISO, else fall back to `xbps-install`.
+    #[default]
+    Auto,
+    /// Require pre-built Btrfs image (`conchy-root.sfs`) deployment.
+    Image,
+    /// Force traditional full `xbps-install` from repositories.
+    Xbps,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallAnswers {
     pub locale: String,
+    #[serde(default = "default_true")]
+    pub include_russian_locale: bool,
     pub keymap: String,
     pub timezone: String,
     pub disk: PathBuf,
@@ -58,6 +72,14 @@ pub struct InstallAnswers {
     pub password: String,
     #[serde(default = "default_base_packages")]
     pub packages: Vec<String>,
+    #[serde(default)]
+    pub extra_packages: Vec<String>,
+    #[serde(default)]
+    pub install_source: InstallSource,
+    #[serde(default)]
+    pub enable_online_repos: bool,
+    #[serde(default)]
+    pub skip_media_verify: bool,
     #[serde(default)]
     pub repositories: Vec<String>,
     #[serde(default)]
@@ -88,6 +110,7 @@ impl Default for InstallAnswers {
     fn default() -> Self {
         Self {
             locale: "en_US.UTF-8".into(),
+            include_russian_locale: true,
             keymap: "us".into(),
             timezone: "UTC".into(),
             disk: PathBuf::from("/dev/vda"),
@@ -106,6 +129,10 @@ impl Default for InstallAnswers {
             user_full_name: "Conchy User".into(),
             password: String::new(),
             packages: default_base_packages(),
+            extra_packages: Vec::new(),
+            install_source: InstallSource::Auto,
+            enable_online_repos: false,
+            skip_media_verify: false,
             repositories: Vec::new(),
             xbps_cachedir: None,
             root_mount: default_root_mount(),

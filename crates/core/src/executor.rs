@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -9,11 +10,12 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 
 use crate::answers::{InstallAnswers, InstallSource};
+use crate::disks::split_partition_device;
 use crate::media::{
     MediaVerifyState, StreamProgress, discover_live_media, generate_fresh_uuid,
     stream_image_to_device, verify_live_media,
 };
-use crate::plan::{InstallPlan, build_install_plan, render_target_configs};
+use crate::plan::{InstallPlan, PartitionMode, build_install_plan, render_target_configs};
 
 #[derive(Debug, Clone)]
 pub enum InstallEvent {
@@ -125,18 +127,31 @@ where
         InstallSource::Auto => live_media.is_some(),
     };
 
-    step!(&format!(
-        "Starting Conchy OS installation on {} (mode={}, LUKS2={}, hibernation={} MiB, home_snap={})",
-        answers.disk.display(),
-        if use_image_deploy {
-            "btrfs-image"
-        } else {
-            "xbps"
-        },
-        plan.encrypt_luks,
-        plan.swap_size_mib,
-        plan.enable_home_snapshots
-    ));
+    let source_label = if use_image_deploy {
+        "btrfs-image"
+    } else {
+        "xbps"
+    };
+    match &plan.partition_mode {
+        PartitionMode::WholeDisk => step!(&format!(
+            "Starting Conchy OS installation on {} (mode={source_label}, LUKS2={}, hibernation={} MiB, home_snap={})",
+            answers.disk.display(),
+            plan.encrypt_luks,
+            plan.swap_size_mib,
+            plan.enable_home_snapshots
+        )),
+        PartitionMode::ExistingPartitions {
+            esp_partition,
+            root_partition,
+        } => step!(&format!(
+            "Starting Conchy OS installation on existing partitions ESP={} Root={} (mode={source_label}, LUKS2={}, hibernation={} MiB, home_snap={})",
+            esp_partition.display(),
+            root_partition.display(),
+            plan.encrypt_luks,
+            plan.swap_size_mib,
+            plan.enable_home_snapshots
+        )),
+    }
 
     if dry_run {
         step!("Dry-run enabled: rendering target configurations without modifying disks");
@@ -159,8 +174,26 @@ where
         return Ok(plan);
     }
 
-    if !answers.disk.exists() {
-        bail!("target block device {} not found", answers.disk.display());
+    match &plan.partition_mode {
+        PartitionMode::WholeDisk => {
+            if !answers.disk.exists() {
+                bail!("target block device {} not found", answers.disk.display());
+            }
+        }
+        PartitionMode::ExistingPartitions {
+            esp_partition,
+            root_partition,
+        } => {
+            if !esp_partition.exists() {
+                bail!("target ESP partition {} not found", esp_partition.display());
+            }
+            if !root_partition.exists() {
+                bail!(
+                    "target root partition {} not found",
+                    root_partition.display()
+                );
+            }
+        }
     }
 
     // Pre-flight media integrity check BEFORE touching the user's disk.
@@ -189,49 +222,62 @@ where
         luks_opened: false,
     };
 
-    step!("Wiping existing partition table and creating GPT ESP + root");
-    let _ = run_cmd(
-        "wipefs",
-        &["-a", &answers.disk.to_string_lossy()],
-        &mut logger,
-    );
-    run_checked(
-        "sgdisk",
-        &[
-            "--zap-all",
-            "-n",
-            "1:0:+1024M",
-            "-t",
-            "1:ef00",
-            "-c",
-            "1:CONCHY_ESP",
-            "-n",
-            "2:0:0",
-            "-t",
-            "2:8300",
-            "-c",
-            "2:CONCHY_ROOT",
-            &answers.disk.to_string_lossy(),
-        ],
-        &mut logger,
-    )?;
-    let _ = run_cmd("partprobe", &[&answers.disk.to_string_lossy()], &mut logger);
-    let _ = run_cmd("udevadm", &["settle"], &mut logger);
-    wait_for_device(&plan.esp_partition)?;
-    wait_for_device(&plan.root_partition)?;
+    match &plan.partition_mode {
+        PartitionMode::WholeDisk => {
+            step!("Wiping existing partition table and creating GPT ESP + root");
+            let _ = run_cmd(
+                "wipefs",
+                &["-a", &answers.disk.to_string_lossy()],
+                &mut logger,
+            );
+            run_checked(
+                "sgdisk",
+                &[
+                    "--zap-all",
+                    "-n",
+                    "1:0:+1024M",
+                    "-t",
+                    "1:ef00",
+                    "-c",
+                    "1:CONCHY_ESP",
+                    "-n",
+                    "2:0:0",
+                    "-t",
+                    "2:8300",
+                    "-c",
+                    "2:CONCHY_ROOT",
+                    &answers.disk.to_string_lossy(),
+                ],
+                &mut logger,
+            )?;
+            let _ = run_cmd("partprobe", &[&answers.disk.to_string_lossy()], &mut logger);
+            let _ = run_cmd("udevadm", &["settle"], &mut logger);
+            wait_for_device(&plan.esp_partition)?;
+            wait_for_device(&plan.root_partition)?;
 
-    step!("Formatting EFI System Partition as FAT32");
-    run_checked(
-        "mkfs.fat",
-        &[
-            "-F",
-            "32",
-            "-n",
-            "CONCHY_ESP",
-            &plan.esp_partition.to_string_lossy(),
-        ],
-        &mut logger,
-    )?;
+            step!("Formatting EFI System Partition as FAT32");
+            run_checked(
+                "mkfs.fat",
+                &[
+                    "-F",
+                    "32",
+                    "-n",
+                    "CONCHY_ESP",
+                    &plan.esp_partition.to_string_lossy(),
+                ],
+                &mut logger,
+            )?;
+        }
+        PartitionMode::ExistingPartitions { .. } => {
+            step!(&format!(
+                "Dual-boot mode: preserving partition table and existing ESP {} (formatting only root {})",
+                plan.esp_partition.display(),
+                plan.root_partition.display()
+            ));
+            wait_for_device(&plan.esp_partition)?;
+            wait_for_device(&plan.root_partition)?;
+        }
+    }
 
     let luks_uuid = if plan.encrypt_luks {
         step!("Initializing LUKS2 container on root partition");
@@ -254,6 +300,10 @@ where
             "cryptsetup",
             &[
                 "open",
+                "--type",
+                "luks2",
+                "--allow-discards",
+                "--persistent",
                 &plan.root_partition.to_string_lossy(),
                 "cryptroot",
                 "-",
@@ -326,6 +376,7 @@ where
         let _ = run_cmd("udevadm", &["settle"], &mut logger);
 
         fs::create_dir_all(&top_mount)?;
+        guard.mount_points.push(top_mount.clone());
         run_checked(
             "mount",
             &[
@@ -364,6 +415,7 @@ where
         }
         ensure_at_mountpoints(&top_mount.join("@"))?;
         run_checked("umount", &[&top_mount.to_string_lossy()], &mut logger)?;
+        guard.mount_points.retain(|p| p != &top_mount);
         blkid_uuid(&plan.btrfs_device)?
     } else {
         step!("Formatting Btrfs filesystem and creating flat subvolumes");
@@ -380,6 +432,7 @@ where
         let uuid = blkid_uuid(&plan.btrfs_device)?;
 
         fs::create_dir_all(&top_mount)?;
+        guard.mount_points.push(top_mount.clone());
         run_checked(
             "mount",
             &[
@@ -401,6 +454,7 @@ where
         }
         ensure_at_mountpoints(&top_mount.join("@"))?;
         run_checked("umount", &[&top_mount.to_string_lossy()], &mut logger)?;
+        guard.mount_points.retain(|p| p != &top_mount);
         uuid
     };
     let esp_uuid = blkid_uuid(&plan.esp_partition)?;
@@ -599,7 +653,7 @@ where
         }
     }
 
-    let kernel_version = discover_installed_kernel_version(&boot_mount)?;
+    let kernel_version = discover_installed_kernel_version(&answers.root_mount, &boot_mount)?;
     let configs = render_target_configs(
         answers,
         &plan,
@@ -670,7 +724,18 @@ where
         answers.root_mount.join("etc/greetd/config.toml"),
         &configs.greetd_config,
     )?;
-    fs::write(boot_mount.join("limine.conf"), &configs.limine_conf)?;
+    let preserve_existing_fallback = matches!(
+        plan.partition_mode,
+        PartitionMode::ExistingPartitions { .. }
+    );
+    let limine_conf_path = boot_mount.join("limine.conf");
+    if preserve_existing_fallback && limine_conf_path.exists() {
+        let backup = boot_mount.join("limine.conf.pre-conchy.bak");
+        if !backup.exists() {
+            let _ = fs::copy(&limine_conf_path, &backup);
+        }
+    }
+    fs::write(&limine_conf_path, &configs.limine_conf)?;
 
     step!("Installing Limine UEFI bootloader");
     let limine_efi = answers.root_mount.join("usr/share/limine/BOOTX64.EFI");
@@ -680,19 +745,22 @@ where
             limine_efi.display()
         );
     }
-    for rel_dir in ["EFI/BOOT", "EFI/limine"] {
-        let dir = boot_mount.join(rel_dir);
-        fs::create_dir_all(&dir)?;
-        fs::copy(&limine_efi, dir.join("BOOTX64.EFI"))?;
-    }
-    let _ = run_cmd(
+    install_limine_efi(&limine_efi, &boot_mount, preserve_existing_fallback)?;
+    let (efi_disk, efi_part) = match &plan.partition_mode {
+        PartitionMode::WholeDisk => (answers.disk.clone(), 1u32),
+        PartitionMode::ExistingPartitions { esp_partition, .. } => {
+            split_partition_device(esp_partition).unwrap_or_else(|| (answers.disk.clone(), 1u32))
+        }
+    };
+    let efi_part_str = efi_part.to_string();
+    let efiboot_rc = run_cmd(
         "efibootmgr",
         &[
             "--create",
             "--disk",
-            &answers.disk.to_string_lossy(),
+            &efi_disk.to_string_lossy(),
             "--part",
-            "1",
+            &efi_part_str,
             "--label",
             "Conchy OS",
             "--loader",
@@ -700,6 +768,14 @@ where
         ],
         &mut logger,
     );
+    if preserve_existing_fallback
+        && boot_mount.join("EFI/BOOT/BOOTX64.EFI").exists()
+        && efiboot_rc != 0
+    {
+        bail!(
+            "Dual-boot install preserved existing EFI/BOOT/BOOTX64.EFI, but failed to register UEFI boot entry via efibootmgr (exit code {efiboot_rc}). Register \\EFI\\limine\\BOOTX64.EFI manually or enable UEFI NVRAM access."
+        );
+    }
 
     step!("Configuring user account, locales, initramfs, conchy-system, and initial snapshot");
     fs::create_dir_all(answers.root_mount.join("etc/sudoers.d"))?;
@@ -841,10 +917,15 @@ where
         } else if plan.enable_secure_boot && !sb_already_active {
             step!(&format!(
                 "Secure Boot will activate on next reboot (changing PCR 7); skipping pre-reboot TPM2 seal. \
-                 After booting with Secure Boot active, run: conchy-system tpm enroll --device {} --pcrs {}",
+                 After booting with Secure Boot active, run: sudo conchy-system tpm enroll --device {} --pcrs {}",
                 plan.root_partition.display(),
                 plan.tpm2_pcrs
             ));
+            write_pending_tpm2_reminder(
+                &answers.root_mount,
+                &plan.root_partition,
+                &plan.tpm2_pcrs,
+            )?;
         } else if let (Some(pin), Some(pass)) = (
             answers.tpm2_pin.as_deref(),
             answers.luks_passphrase.as_deref(),
@@ -905,6 +986,55 @@ where
     guard.unmount_all();
     step!("Conchy OS installation finished cleanly.");
     Ok(plan)
+}
+
+pub(crate) fn install_limine_efi(
+    limine_efi: &Path,
+    boot_mount: &Path,
+    preserve_existing_fallback: bool,
+) -> Result<()> {
+    let limine_dir = boot_mount.join("EFI/limine");
+    fs::create_dir_all(&limine_dir)?;
+    fs::copy(limine_efi, limine_dir.join("BOOTX64.EFI"))?;
+
+    let fallback_dir = boot_mount.join("EFI/BOOT");
+    let fallback_efi = fallback_dir.join("BOOTX64.EFI");
+    if !preserve_existing_fallback || !fallback_efi.exists() {
+        fs::create_dir_all(&fallback_dir)?;
+        fs::copy(limine_efi, fallback_efi)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_pending_tpm2_reminder(
+    root_mount: &Path,
+    root_partition: &Path,
+    pcrs: &str,
+) -> Result<()> {
+    let state_dir = root_mount.join("var/lib/conchy");
+    fs::create_dir_all(&state_dir)?;
+    let marker = state_dir.join("pending-tpm2-enroll");
+    fs::write(
+        &marker,
+        format!("device={}\npcrs={pcrs}\n", root_partition.display()),
+    )?;
+
+    let profile_dir = root_mount.join("etc/profile.d");
+    fs::create_dir_all(&profile_dir)?;
+    let script_path = profile_dir.join("90-conchy-tpm2-reminder.sh");
+    let script = format!(
+        "# Created by conchy-install when Secure Boot + TPM2 enrollment was deferred to post-reboot.\n\
+         if [ -t 1 ] && [ -f /var/lib/conchy/pending-tpm2-enroll ]; then\n\
+             printf '\\n[Conchy OS] TPM2 unlock enrollment is pending (deferred until Secure Boot is active).\\n'\n\
+             printf '  Run: sudo conchy-system tpm enroll --device %s --pcrs %s\\n' '{}' '{}'\n\
+             printf '  Remove /var/lib/conchy/pending-tpm2-enroll once enrolled to hide this reminder.\\n\\n'\n\
+         fi\n",
+        root_partition.display(),
+        pcrs
+    );
+    fs::write(&script_path, script)?;
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o644))?;
+    Ok(())
 }
 
 fn is_uefi_secure_boot_active() -> bool {
@@ -1102,7 +1232,66 @@ fn configure_libc_locales(
     Ok(())
 }
 
-fn discover_installed_kernel_version(boot_dir: &Path) -> Result<String> {
+/// Compares two Void Linux kernel version strings (e.g. `7.3.0_1`, `6.18.0_1`, `6.9.0_1`)
+/// using numeric-aware version comparison instead of lexicographical ordering.
+pub(crate) fn compare_kernel_versions(a: &str, b: &str) -> Ordering {
+    let (a_ver, a_rev) = a.split_once('_').unwrap_or((a, "0"));
+    let (b_ver, b_rev) = b.split_once('_').unwrap_or((b, "0"));
+
+    let mut a_parts = a_ver.split(['.', '-']);
+    let mut b_parts = b_ver.split(['.', '-']);
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (Some(ap), Some(bp)) => {
+                let ord = match (ap.parse::<u64>(), bp.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => an.cmp(&bn),
+                    _ => ap.cmp(bp),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => break,
+        }
+    }
+
+    let rev_ord = match (a_rev.parse::<u64>(), b_rev.parse::<u64>()) {
+        (Ok(ar), Ok(br)) => ar.cmp(&br),
+        _ => a_rev.cmp(b_rev),
+    };
+    rev_ord.then_with(|| a.cmp(b))
+}
+
+fn discover_installed_kernel_version(target_root: &Path, boot_dir: &Path) -> Result<String> {
+    // Prefer kernels installed inside target rootfs (/usr/lib/modules or /lib/modules) so a
+    // shared dual-boot ESP with another distro's higher-version vmlinuz-* is never picked.
+    let mut root_versions = Vec::new();
+    for rel in ["usr/lib/modules", "lib/modules"] {
+        let mod_dir = target_root.join(rel);
+        if let Ok(entries) = fs::read_dir(&mod_dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                    && let Some(name) = entry.file_name().to_str()
+                    && !name.is_empty()
+                    && !root_versions.iter().any(|v| v == name)
+                {
+                    root_versions.push(name.to_string());
+                }
+            }
+        }
+        if !root_versions.is_empty() {
+            break;
+        }
+    }
+    if !root_versions.is_empty() {
+        root_versions.sort_by(|a, b| compare_kernel_versions(a, b));
+        if let Some(latest) = root_versions.pop() {
+            return Ok(latest);
+        }
+    }
+
     let mut versions = Vec::new();
     if let Ok(entries) = fs::read_dir(boot_dir) {
         for entry in entries.flatten() {
@@ -1113,7 +1302,7 @@ fn discover_installed_kernel_version(boot_dir: &Path) -> Result<String> {
             }
         }
     }
-    versions.sort();
+    versions.sort_by(|a, b| compare_kernel_versions(a, b));
     Ok(versions.pop().unwrap_or_else(|| "6.18.0_1".into()))
 }
 
@@ -1276,5 +1465,101 @@ mod tests {
         let after = fs::read_to_string(etc_def.join("libc-locales")).unwrap();
         assert!(after.contains("en_US.UTF-8 UTF-8\n"));
         assert!(after.contains("#ru_RU.UTF-8 UTF-8\n"));
+    }
+
+    #[test]
+    fn version_aware_kernel_sort_orders_7_3_over_6_18_over_6_9() {
+        assert_eq!(
+            compare_kernel_versions("7.3.0_1", "6.18.0_1"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_kernel_versions("6.18.0_1", "6.9.0_1"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_kernel_versions("6.18.0_10", "6.18.0_2"),
+            Ordering::Greater
+        );
+
+        let empty_root = tempdir().unwrap();
+        let tmp = tempdir().unwrap();
+        fs::write(tmp.path().join("vmlinuz-6.9.0_1"), b"k1").unwrap();
+        fs::write(tmp.path().join("vmlinuz-6.18.0_1"), b"k2").unwrap();
+        fs::write(tmp.path().join("vmlinuz-7.3.0_1"), b"k3").unwrap();
+        assert_eq!(
+            discover_installed_kernel_version(empty_root.path(), tmp.path()).unwrap(),
+            "7.3.0_1"
+        );
+
+        let tmp2 = tempdir().unwrap();
+        fs::write(tmp2.path().join("vmlinuz-6.9.0_1"), b"k1").unwrap();
+        fs::write(tmp2.path().join("vmlinuz-6.18.0_1"), b"k2").unwrap();
+        assert_eq!(
+            discover_installed_kernel_version(empty_root.path(), tmp2.path()).unwrap(),
+            "6.18.0_1"
+        );
+
+        // Dual-boot shared ESP: target rootfs /usr/lib/modules wins over foreign ESP vmlinuz-*
+        let target_root = tempdir().unwrap();
+        fs::create_dir_all(target_root.path().join("usr/lib/modules/6.18.0_1")).unwrap();
+        assert_eq!(
+            discover_installed_kernel_version(target_root.path(), tmp.path()).unwrap(),
+            "6.18.0_1"
+        );
+    }
+
+    #[test]
+    fn limine_efi_install_preserves_existing_fallback_in_dual_boot() {
+        let tmp = tempdir().unwrap();
+        let limine_src = tmp.path().join("limine-BOOTX64.EFI");
+        fs::write(&limine_src, b"LIMINE_EFI").unwrap();
+
+        let esp = tmp.path().join("esp");
+        fs::create_dir_all(esp.join("EFI/BOOT")).unwrap();
+        fs::create_dir_all(esp.join("EFI/Microsoft/Boot")).unwrap();
+        fs::write(esp.join("EFI/BOOT/BOOTX64.EFI"), b"WINDOWS_FALLBACK").unwrap();
+        fs::write(esp.join("EFI/Microsoft/Boot/bootmgfw.efi"), b"WINDOWS_MGR").unwrap();
+
+        // Dual-boot mode: preserve existing EFI/BOOT/BOOTX64.EFI and EFI/Microsoft
+        install_limine_efi(&limine_src, &esp, true).unwrap();
+        assert_eq!(
+            fs::read(esp.join("EFI/limine/BOOTX64.EFI")).unwrap(),
+            b"LIMINE_EFI"
+        );
+        assert_eq!(
+            fs::read(esp.join("EFI/BOOT/BOOTX64.EFI")).unwrap(),
+            b"WINDOWS_FALLBACK"
+        );
+        assert_eq!(
+            fs::read(esp.join("EFI/Microsoft/Boot/bootmgfw.efi")).unwrap(),
+            b"WINDOWS_MGR"
+        );
+
+        // When EFI/BOOT/BOOTX64.EFI does not exist yet, dual-boot mode writes it
+        fs::remove_file(esp.join("EFI/BOOT/BOOTX64.EFI")).unwrap();
+        install_limine_efi(&limine_src, &esp, true).unwrap();
+        assert_eq!(
+            fs::read(esp.join("EFI/BOOT/BOOTX64.EFI")).unwrap(),
+            b"LIMINE_EFI"
+        );
+    }
+
+    #[test]
+    fn writes_pending_tpm2_reminder_marker_and_profile_script() {
+        let tmp = tempdir().unwrap();
+        write_pending_tpm2_reminder(tmp.path(), Path::new("/dev/nvme0n1p2"), "7").unwrap();
+
+        let marker =
+            fs::read_to_string(tmp.path().join("var/lib/conchy/pending-tpm2-enroll")).unwrap();
+        assert!(marker.contains("device=/dev/nvme0n1p2"));
+        assert!(marker.contains("pcrs=7"));
+
+        let script =
+            fs::read_to_string(tmp.path().join("etc/profile.d/90-conchy-tpm2-reminder.sh"))
+                .unwrap();
+        assert!(script.contains("/var/lib/conchy/pending-tpm2-enroll"));
+        assert!(script.contains("sudo conchy-system tpm enroll"));
+        assert!(script.contains("/dev/nvme0n1p2"));
     }
 }

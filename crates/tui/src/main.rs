@@ -10,7 +10,7 @@ use anyhow::Result;
 use clap::Parser;
 use conchy_install_core::{
     InstallAnswers, InstallEvent, MediaVerifyState, check_network_status, connect_wifi,
-    discover_live_media, execute_install, list_block_disks, probe_hardware,
+    discover_live_media, execute_install, list_block_disks, list_block_partitions, probe_hardware,
     recommended_hardware_options, scan_wifi_networks, trigger_kexec_just_try, verify_live_media,
 };
 use crossterm::event::{self, Event};
@@ -94,6 +94,7 @@ fn run_tui_loop(
     log_path: Option<PathBuf>,
 ) -> Result<()> {
     let disks = list_block_disks();
+    let partitions = list_block_partitions();
     let probe = probe_hardware();
     let hw_options = recommended_hardware_options(&probe);
     let live_media = discover_live_media();
@@ -101,6 +102,7 @@ fn run_tui_loop(
 
     let mut state = WizardState::new(
         disks,
+        partitions,
         hw_options,
         live_media.is_some(),
         net_status,

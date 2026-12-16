@@ -18,12 +18,15 @@ pub struct HardwareProbe {
     pub cpu_vendor: Option<String>,
     pub has_intel_gpu: bool,
     pub has_intel_arc_xe: bool,
+    pub has_intel_panther_lake: bool,
+    pub has_intel_audio: bool,
     pub intel_gpu_device_id: Option<String>,
     pub has_amd_gpu: bool,
     pub has_nvidia_gpu: bool,
     pub nvidia_gpu_device_id: Option<String>,
     pub has_broadcom_wifi: bool,
     pub is_qemu_vm: bool,
+    pub is_xiaomi_tm2424: bool,
     pub has_battery: bool,
 }
 
@@ -90,9 +93,17 @@ pub fn probe_hardware_from(
                         if is_intel_arc_or_xe_device(&device_lc) {
                             probe.has_intel_arc_xe = true;
                         }
+                        if is_intel_panther_lake_device(&device_lc) {
+                            probe.has_intel_panther_lake = true;
+                        }
                     }
                     _ => {}
                 }
+            }
+
+            // Multimedia / Audio controller (PCI base class 0x04xxxx) with Intel vendor 0x8086
+            if class_lc.starts_with("0x04") && vendor_lc == "0x8086" {
+                probe.has_intel_audio = true;
             }
 
             // Network controller (0x0280xx = wireless) with Broadcom vendor 0x14e4
@@ -108,12 +119,18 @@ pub fn probe_hardware_from(
     let product_name = read_trimmed(&dmi_dir.join("product_name"))
         .unwrap_or_default()
         .to_ascii_lowercase();
+    let board_name = read_trimmed(&dmi_dir.join("board_name"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if sys_vendor.contains("qemu")
         || product_name.contains("qemu")
         || product_name.contains("kvm")
         || product_name.contains("standard pc")
     {
         probe.is_qemu_vm = true;
+    }
+    if product_name.contains("tm2424") || board_name.contains("tm2424") {
+        probe.is_xiaomi_tm2424 = true;
     }
 
     if let Ok(entries) = fs::read_dir(power_supply_dir) {
@@ -131,7 +148,7 @@ pub fn probe_hardware_from(
 }
 
 /// Checks whether an Intel PCI GPU device ID belongs to Arc (Alchemist / Battlemage)
-/// or modern Xe-capable integrated GPUs (Meteor Lake / Lunar Lake / Arrow Lake).
+/// or modern Xe-capable integrated GPUs (Meteor Lake / Lunar Lake / Arrow Lake / Panther Lake).
 pub fn is_intel_arc_or_xe_device(device_hex: &str) -> bool {
     let clean = device_hex.trim().trim_start_matches("0x");
     let Ok(id) = u16::from_str_radix(clean, 16) else {
@@ -143,8 +160,18 @@ pub fn is_intel_arc_or_xe_device(device_hex: &str) -> bool {
             | 0x5690..=0x56c2 // Arc Alchemist (DG2)
             | 0x6420..=0x64b0 // Lunar Lake (Xe2)
             | 0x7d40..=0x7ddf // Meteor Lake / Arrow Lake (Xe-LPG)
+            | 0xb080..=0xb0ff // Panther Lake (Xe3 / Arc B390)
             | 0xe202..=0xe223 // Arc Battlemage (Xe2-HPG)
     )
+}
+
+/// Checks whether an Intel PCI GPU device ID belongs to Panther Lake (`0xb080..=0xb0ff`).
+pub fn is_intel_panther_lake_device(device_hex: &str) -> bool {
+    let clean = device_hex.trim().trim_start_matches("0x");
+    let Ok(id) = u16::from_str_radix(clean, 16) else {
+        return false;
+    };
+    matches!(id, 0xb080..=0xb0ff)
 }
 
 /// Builds the list of hardware-specific package recommendations from a probe result.
@@ -261,6 +288,45 @@ pub fn recommended_hardware_options(probe: &HardwareProbe) -> Vec<HardwarePackag
         });
     }
 
+    if probe.has_intel_audio || probe.has_intel_gpu || probe.has_battery {
+        let reason = if probe.has_intel_audio {
+            "Intel audio controller detected"
+        } else if probe.has_intel_gpu {
+            "Intel platform detected"
+        } else {
+            "Laptop hardware detected"
+        };
+        opts.push(HardwarePackageOption {
+            id: "sof-firmware".into(),
+            label: "Sound Open Firmware (SOF Audio)".into(),
+            reason: reason.into(),
+            packages: vec!["sof-firmware".into()],
+            enabled: true,
+            requires_nonfree: false,
+        });
+    }
+
+    if probe.has_intel_panther_lake || probe.is_xiaomi_tm2424 {
+        let reason = match (probe.has_intel_panther_lake, probe.is_xiaomi_tm2424) {
+            (true, true) => {
+                "Intel Panther Lake + Xiaomi TM2424 detected (requires Linux 7.3+ for audio/WMI)"
+            }
+            (true, false) => {
+                "Intel Panther Lake GPU detected (requires Linux 7.3+ for audio/GPU support)"
+            }
+            (false, true) => "Xiaomi TM2424 detected (requires Linux 7.3+ for audio/WMI)",
+            (false, false) => unreachable!(),
+        };
+        opts.push(HardwarePackageOption {
+            id: "linux-mainline".into(),
+            label: "Linux Mainline Kernel (7.3+)".into(),
+            reason: reason.into(),
+            packages: vec!["linux-mainline".into()],
+            enabled: true,
+            requires_nonfree: false,
+        });
+    }
+
     if probe.has_battery {
         opts.push(HardwarePackageOption {
             id: "conchy-laptop".into(),
@@ -339,6 +405,79 @@ mod tests {
         assert!(pkgs.contains(&"mesa-vulkan-intel".to_string()));
         assert!(pkgs.contains(&"nvidia".to_string()));
         assert!(pkgs.contains(&"conchy-laptop".to_string()));
+        assert!(pkgs.contains(&"sof-firmware".to_string()));
         assert!(!pkgs.contains(&"qemu-ga".to_string()));
+        assert!(!pkgs.contains(&"linux-mainline".to_string()));
+    }
+
+    #[test]
+    fn detects_panther_lake_b090_sof_firmware_and_linux_mainline() {
+        assert!(is_intel_arc_or_xe_device("0xb090"));
+        assert!(is_intel_panther_lake_device("0xb090"));
+        assert!(is_intel_arc_or_xe_device("0xb080"));
+        assert!(is_intel_arc_or_xe_device("0xb0ff"));
+        assert!(!is_intel_panther_lake_device("0x56a0"));
+
+        let tmp = tempdir().unwrap();
+        let cpuinfo = tmp.path().join("cpuinfo");
+        fs::write(&cpuinfo, "processor\t: 0\nvendor_id\t: GenuineIntel\n").unwrap();
+
+        let pci = tmp.path().join("pci");
+        let ptl = pci.join("0000:00:02.0");
+        fs::create_dir_all(&ptl).unwrap();
+        fs::write(ptl.join("class"), "0x030000\n").unwrap();
+        fs::write(ptl.join("vendor"), "0x8086\n").unwrap();
+        fs::write(ptl.join("device"), "0xb090\n").unwrap();
+
+        let audio = pci.join("0000:00:1f.3");
+        fs::create_dir_all(&audio).unwrap();
+        fs::write(audio.join("class"), "0x040100\n").unwrap();
+        fs::write(audio.join("vendor"), "0x8086\n").unwrap();
+        fs::write(audio.join("device"), "0xe428\n").unwrap();
+
+        let dmi = tmp.path().join("dmi");
+        fs::create_dir_all(&dmi).unwrap();
+        fs::write(dmi.join("sys_vendor"), "Xiaomi\n").unwrap();
+        fs::write(dmi.join("product_name"), "TM2424\n").unwrap();
+
+        let ps = tmp.path().join("power_supply");
+        let bat = ps.join("BAT0");
+        fs::create_dir_all(&bat).unwrap();
+        fs::write(bat.join("type"), "Battery\n").unwrap();
+
+        let probe = probe_hardware_from(&cpuinfo, &pci, &dmi, &ps);
+        assert!(probe.has_intel_gpu);
+        assert!(probe.has_intel_arc_xe);
+        assert!(probe.has_intel_panther_lake);
+        assert!(probe.has_intel_audio);
+        assert!(probe.is_xiaomi_tm2424);
+
+        let opts = recommended_hardware_options(&probe);
+        let pkgs = collect_selected_hardware_packages(&opts);
+        assert!(pkgs.contains(&"mesa-vulkan-intel".to_string()));
+        assert!(pkgs.contains(&"sof-firmware".to_string()));
+        assert!(pkgs.contains(&"linux-mainline".to_string()));
+    }
+
+    #[test]
+    fn detects_xiaomi_tm2424_dmi_and_recommends_linux_mainline() {
+        let tmp = tempdir().unwrap();
+        let cpuinfo = tmp.path().join("cpuinfo");
+        fs::write(&cpuinfo, "vendor_id\t: GenuineIntel\n").unwrap();
+        let pci = tmp.path().join("pci");
+        fs::create_dir_all(&pci).unwrap();
+        let dmi = tmp.path().join("dmi");
+        fs::create_dir_all(&dmi).unwrap();
+        fs::write(dmi.join("product_name"), "Xiaomi Book Pro TM2424\n").unwrap();
+        let ps = tmp.path().join("power_supply");
+        fs::create_dir_all(&ps).unwrap();
+
+        let probe = probe_hardware_from(&cpuinfo, &pci, &dmi, &ps);
+        assert!(probe.is_xiaomi_tm2424);
+        assert!(!probe.has_intel_panther_lake);
+
+        let opts = recommended_hardware_options(&probe);
+        let pkgs = collect_selected_hardware_packages(&opts);
+        assert!(pkgs.contains(&"linux-mainline".to_string()));
     }
 }

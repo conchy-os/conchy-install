@@ -2,7 +2,8 @@ use std::fs;
 
 use conchy_install_core::plan::render_target_configs;
 use conchy_install_core::{
-    InstallAnswers, build_install_plan, execute_install, list_block_disks_from, partition_path,
+    InstallAnswers, PartitionMode, build_install_plan, execute_install, list_block_disks_from,
+    list_block_partitions_from, partition_path, split_partition_device,
 };
 use tempfile::TempDir;
 
@@ -55,16 +56,105 @@ fn plan_and_rendered_configs_cover_btrfs_luks2_hibernation_and_snapper() {
     assert!(cfgs.fstab.contains("subvol=@var_log"));
     assert!(cfgs.fstab.contains("subvol=@snapshots"));
     assert!(cfgs.fstab.contains("/swap/swapfile\tnone\tswap"));
-    assert!(cfgs.crypttab.unwrap().contains("luks-uuid-111"));
+    // Btrfs root (and all Btrfs subvolumes) must use fsck pass 0
+    let root_fstab_line = cfgs
+        .fstab
+        .lines()
+        .find(|l| l.contains("\t/\tbtrfs\t"))
+        .expect("root fstab entry");
+    assert!(
+        root_fstab_line.ends_with("\t0\t0"),
+        "expected Btrfs / fsck pass 0, got: {root_fstab_line}"
+    );
+    let crypttab = cfgs.crypttab.unwrap();
+    assert!(crypttab.contains("luks-uuid-111"));
+    assert!(crypttab.contains("luks,discard"));
     assert!(
         cfgs.dracut_conf
             .contains("70overlayfs".trim_start_matches("70"))
     );
     assert!(cfgs.snapper_sysconf.contains("\"root home\""));
     assert!(cfgs.limine_conf.contains("rd.luks.uuid=luks-uuid-111"));
+    assert!(cfgs.limine_conf.contains("rd.luks.options=discard"));
     assert!(cfgs.limine_conf.contains("resume=/dev/mapper/cryptroot"));
     assert!(cfgs.limine_conf.contains("resume_offset=61888"));
     assert!(cfgs.limine_conf.contains("rootflags=subvol=@"));
+}
+
+#[test]
+fn partition_mode_whole_disk_vs_existing_partitions_plan_and_validation() {
+    let whole_answers = InstallAnswers {
+        disk: "/dev/nvme0n1".into(),
+        password: "pw".into(),
+        ..Default::default()
+    };
+    assert_eq!(whole_answers.partition_mode, PartitionMode::WholeDisk);
+    whole_answers.validate().unwrap();
+    let whole_plan = build_install_plan(&whole_answers);
+    assert_eq!(whole_plan.partition_mode, PartitionMode::WholeDisk);
+    assert_eq!(whole_plan.esp_partition.to_string_lossy(), "/dev/nvme0n1p1");
+    assert_eq!(
+        whole_plan.root_partition.to_string_lossy(),
+        "/dev/nvme0n1p2"
+    );
+
+    let dual_answers = InstallAnswers {
+        disk: "/dev/nvme0n1".into(),
+        partition_mode: PartitionMode::ExistingPartitions {
+            esp_partition: "/dev/nvme0n1p1".into(),
+            root_partition: "/dev/nvme0n1p5".into(),
+        },
+        password: "pw".into(),
+        ..Default::default()
+    };
+    dual_answers.validate().unwrap();
+    let dual_plan = build_install_plan(&dual_answers);
+    assert!(matches!(
+        dual_plan.partition_mode,
+        PartitionMode::ExistingPartitions { .. }
+    ));
+    assert_eq!(dual_plan.esp_partition.to_string_lossy(), "/dev/nvme0n1p1");
+    assert_eq!(dual_plan.root_partition.to_string_lossy(), "/dev/nvme0n1p5");
+    assert_eq!(dual_plan.btrfs_device.to_string_lossy(), "/dev/nvme0n1p5");
+
+    // Reject identical ESP and Root in ExistingPartitions mode
+    let invalid = InstallAnswers {
+        partition_mode: PartitionMode::ExistingPartitions {
+            esp_partition: "/dev/nvme0n1p1".into(),
+            root_partition: "/dev/nvme0n1p1".into(),
+        },
+        password: "pw".into(),
+        ..Default::default()
+    };
+    assert!(invalid.validate().is_err());
+}
+
+#[test]
+fn split_partition_device_and_sysfs_partition_listing() {
+    assert_eq!(
+        split_partition_device(std::path::Path::new("/dev/nvme0n1p1")),
+        Some((std::path::PathBuf::from("/dev/nvme0n1"), 1))
+    );
+    assert_eq!(
+        split_partition_device(std::path::Path::new("/dev/sda3")),
+        Some((std::path::PathBuf::from("/dev/sda"), 3))
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let sys_block = tmp.path().join("sys_block");
+    fs::create_dir_all(sys_block.join("nvme0n1/nvme0n1p1")).unwrap();
+    fs::write(sys_block.join("nvme0n1/nvme0n1p1/partition"), "1\n").unwrap();
+    fs::write(sys_block.join("nvme0n1/nvme0n1p1/size"), "1048576\n").unwrap();
+    fs::create_dir_all(sys_block.join("nvme0n1/nvme0n1p5")).unwrap();
+    fs::write(sys_block.join("nvme0n1/nvme0n1p5/partition"), "5\n").unwrap();
+    fs::write(sys_block.join("nvme0n1/nvme0n1p5/size"), "209715200\n").unwrap();
+
+    let parts = list_block_partitions_from(&sys_block);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].path.to_string_lossy(), "/dev/nvme0n1p1");
+    assert_eq!(parts[0].part_num, 1);
+    assert_eq!(parts[1].path.to_string_lossy(), "/dev/nvme0n1p5");
+    assert_eq!(parts[1].part_num, 5);
 }
 
 #[test]

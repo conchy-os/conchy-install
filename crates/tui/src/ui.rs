@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 use conchy_install_core::{
-    BlockDisk, HardwarePackageOption, InstallAnswers, MediaVerifyState, NetworkStatus,
-    StreamProgress, WifiNetwork, build_install_plan, collect_selected_hardware_packages,
+    BlockDisk, BlockPartition, HardwarePackageOption, InstallAnswers, MediaVerifyState,
+    NetworkStatus, PartitionMode, StreamProgress, WifiNetwork, build_install_plan,
+    collect_selected_hardware_packages,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -43,6 +44,10 @@ pub struct WizardState {
     pub answers: InstallAnswers,
     pub disks: Vec<BlockDisk>,
     pub selected_disk_idx: usize,
+    pub partitions: Vec<BlockPartition>,
+    pub use_existing_partitions: bool,
+    pub selected_esp_idx: usize,
+    pub selected_root_idx: usize,
     pub hw_options: Vec<HardwarePackageOption>,
     pub extra_packages_input: String,
     pub has_btrfs_image: bool,
@@ -67,6 +72,7 @@ pub struct WizardState {
 impl WizardState {
     pub fn new(
         disks: Vec<BlockDisk>,
+        partitions: Vec<BlockPartition>,
         hw_options: Vec<HardwarePackageOption>,
         has_btrfs_image: bool,
         network_status: NetworkStatus,
@@ -80,11 +86,30 @@ impl WizardState {
         if let Some(p) = log_path {
             answers.log_path = p;
         }
+        let selected_esp_idx = partitions
+            .iter()
+            .position(|p| {
+                p.fstype
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("vfat"))
+                    || p.part_num == 1
+            })
+            .unwrap_or(0);
+        let selected_root_idx = partitions
+            .iter()
+            .enumerate()
+            .find(|(i, _)| *i != selected_esp_idx)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
         Self {
             step: WizardStep::Welcome,
             answers,
             disks,
             selected_disk_idx: 0,
+            partitions,
+            use_existing_partitions: false,
+            selected_esp_idx,
+            selected_root_idx,
             hw_options,
             extra_packages_input: String::new(),
             has_btrfs_image,
@@ -119,6 +144,37 @@ impl WizardState {
             }
         }
         self.answers.extra_packages = extras;
+    }
+
+    fn sync_partition_mode(&mut self) {
+        if self.use_existing_partitions {
+            if let (Some(esp), Some(root)) = (
+                self.partitions.get(self.selected_esp_idx),
+                self.partitions.get(self.selected_root_idx),
+            ) {
+                self.answers.partition_mode = PartitionMode::ExistingPartitions {
+                    esp_partition: esp.path.clone(),
+                    root_partition: root.path.clone(),
+                };
+            }
+        } else {
+            self.answers.partition_mode = PartitionMode::WholeDisk;
+        }
+    }
+
+    fn toggle_partition_mode(&mut self) {
+        if self.use_existing_partitions {
+            self.use_existing_partitions = false;
+            self.active_field_idx = 0;
+            self.sync_partition_mode();
+        } else if self.partitions.len() < 2 {
+            self.status_error =
+                Some("Dual-boot mode requires at least 2 existing partitions (ESP + Root)".into());
+        } else {
+            self.use_existing_partitions = true;
+            self.active_field_idx = 0;
+            self.sync_partition_mode();
+        }
     }
 
     fn hw_field_count(&self) -> usize {
@@ -203,12 +259,36 @@ impl WizardState {
         }
 
         match key.code {
+            KeyCode::Char('m') | KeyCode::Char('M') | KeyCode::Char(' ')
+                if self.step == WizardStep::DiskSelect =>
+            {
+                self.toggle_partition_mode();
+            }
+            KeyCode::Tab if self.step == WizardStep::DiskSelect && self.use_existing_partitions => {
+                self.active_field_idx = (self.active_field_idx + 1) % 2;
+            }
+            KeyCode::BackTab
+                if self.step == WizardStep::DiskSelect && self.use_existing_partitions =>
+            {
+                self.active_field_idx = (self.active_field_idx + 1) % 2;
+            }
             KeyCode::Tab | KeyCode::Down => match self.step {
                 WizardStep::LocaleKeymap => {
                     self.active_field_idx = (self.active_field_idx + 1) % 4;
                 }
                 WizardStep::DiskSelect => {
-                    if !self.disks.is_empty() {
+                    if self.use_existing_partitions {
+                        if !self.partitions.is_empty() {
+                            if self.active_field_idx == 0 {
+                                self.selected_esp_idx =
+                                    (self.selected_esp_idx + 1) % self.partitions.len();
+                            } else {
+                                self.selected_root_idx =
+                                    (self.selected_root_idx + 1) % self.partitions.len();
+                            }
+                            self.sync_partition_mode();
+                        }
+                    } else if !self.disks.is_empty() {
                         self.selected_disk_idx = (self.selected_disk_idx + 1) % self.disks.len();
                         self.answers.disk = self.disks[self.selected_disk_idx].path.clone();
                     }
@@ -230,7 +310,20 @@ impl WizardState {
                     self.active_field_idx = (self.active_field_idx + 3) % 4;
                 }
                 WizardStep::DiskSelect => {
-                    if !self.disks.is_empty() {
+                    if self.use_existing_partitions {
+                        if !self.partitions.is_empty() {
+                            if self.active_field_idx == 0 {
+                                self.selected_esp_idx =
+                                    (self.selected_esp_idx + self.partitions.len() - 1)
+                                        % self.partitions.len();
+                            } else {
+                                self.selected_root_idx =
+                                    (self.selected_root_idx + self.partitions.len() - 1)
+                                        % self.partitions.len();
+                            }
+                            self.sync_partition_mode();
+                        }
+                    } else if !self.disks.is_empty() {
                         self.selected_disk_idx =
                             (self.selected_disk_idx + self.disks.len() - 1) % self.disks.len();
                         self.answers.disk = self.disks[self.selected_disk_idx].path.clone();
@@ -361,7 +454,18 @@ impl WizardState {
         match self.step {
             WizardStep::Welcome => self.step = WizardStep::LocaleKeymap,
             WizardStep::LocaleKeymap => self.step = WizardStep::DiskSelect,
-            WizardStep::DiskSelect => self.step = WizardStep::StorageOptions,
+            WizardStep::DiskSelect => {
+                if let PartitionMode::ExistingPartitions {
+                    esp_partition,
+                    root_partition,
+                } = &self.answers.partition_mode
+                    && esp_partition == root_partition
+                {
+                    self.status_error = Some("ESP and Root partitions must be different".into());
+                    return;
+                }
+                self.step = WizardStep::StorageOptions;
+            }
             WizardStep::StorageOptions => self.step = WizardStep::HardwareNetwork,
             WizardStep::HardwareNetwork => self.step = WizardStep::AccountHost,
             WizardStep::AccountHost => match self.answers.validate() {
@@ -402,13 +506,7 @@ fn handle_text_edit(
         TextField::Password => &mut answers.password,
     };
     match key.code {
-        KeyCode::Char(c)
-            if !(c == ' '
-                && matches!(
-                    field,
-                    TextField::LuksPassphrase | TextField::Tpm2Pin | TextField::Locale
-                )) =>
-        {
+        KeyCode::Char(c) if !(c == ' ' && field == TextField::Locale) => {
             target.push(c);
             true
         }
@@ -473,6 +571,10 @@ pub fn render(f: &mut Frame<'_>, state: &WizardState) {
     } else if state.step == WizardStep::Welcome {
         Line::from(
             "Enter = Install Conchy OS  •  T / Space = Just Try Live Desktop  •  S / Esc = Rescue Shell",
+        )
+    } else if state.step == WizardStep::DiskSelect {
+        Line::from(
+            "Up/Down = select  •  M/Space = toggle Whole Disk / Dual Boot  •  Tab = switch ESP/Root  •  Left = back  •  Enter = next",
         )
     } else if state.step == WizardStep::HardwareNetwork {
         Line::from(
@@ -619,6 +721,117 @@ fn render_locale(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
 }
 
 fn render_disks(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .split(area);
+
+    let mode_text = if state.use_existing_partitions {
+        Line::from(vec![
+            Span::styled(
+                "Mode: Existing Partitions (Dual Boot — ESP preserved, Root formatted)  ",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("[press M/Space for Whole Disk]"),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(
+                "Mode: Whole Disk GPT (default — wipes selected disk)  ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("[press M/Space for Dual Boot / Existing Partitions]"),
+        ])
+    };
+    let mode_bar = Paragraph::new(mode_text).block(
+        Block::default()
+            .title("Step 2/6: Partitioning Mode")
+            .borders(Borders::ALL),
+    );
+    f.render_widget(mode_bar, chunks[0]);
+
+    if state.use_existing_partitions {
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(chunks[1]);
+
+        let format_part = |p: &BlockPartition| -> String {
+            let fs = p.fstype.as_deref().unwrap_or("unknown");
+            let lbl = p
+                .label
+                .as_deref()
+                .map(|l| format!(" \"{l}\""))
+                .unwrap_or_default();
+            format!("{} ({:.1} GiB, {fs}{lbl})", p.path.display(), p.size_gib())
+        };
+
+        let esp_items: Vec<ListItem<'_>> = state
+            .partitions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let selected = i == state.selected_esp_idx;
+                let active = state.active_field_idx == 0;
+                let marker = if selected { ">" } else { " " };
+                let style = if selected && active {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else if selected {
+                    Style::default().fg(Color::Green)
+                } else {
+                    Style::default()
+                };
+                ListItem::new(Span::styled(format!("{marker} {}", format_part(p)), style))
+            })
+            .collect();
+        let esp_title = if state.active_field_idx == 0 {
+            "Existing ESP (/boot, NOT formatted) [ACTIVE]"
+        } else {
+            "Existing ESP (/boot, NOT formatted)"
+        };
+        f.render_widget(
+            List::new(esp_items).block(Block::default().title(esp_title).borders(Borders::ALL)),
+            panes[0],
+        );
+
+        let root_items: Vec<ListItem<'_>> = state
+            .partitions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let selected = i == state.selected_root_idx;
+                let active = state.active_field_idx == 1;
+                let marker = if selected { ">" } else { " " };
+                let style = if selected && active {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else if selected {
+                    Style::default().fg(Color::Green)
+                } else {
+                    Style::default()
+                };
+                ListItem::new(Span::styled(format!("{marker} {}", format_part(p)), style))
+            })
+            .collect();
+        let root_title = if state.active_field_idx == 1 {
+            "Target Root Partition (WILL BE FORMATTED) [ACTIVE]"
+        } else {
+            "Target Root Partition (WILL BE FORMATTED)"
+        };
+        f.render_widget(
+            List::new(root_items).block(Block::default().title(root_title).borders(Borders::ALL)),
+            panes[1],
+        );
+        return;
+    }
+
     let items: Vec<ListItem<'_>> = if state.disks.is_empty() {
         vec![ListItem::new(format!(
             "No physical disks detected; using {}",
@@ -656,10 +869,10 @@ fn render_disks(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
     };
     let list = List::new(items).block(
         Block::default()
-            .title("Step 2/6: Target Disk (Whole Disk GPT)")
+            .title("Target Disk (Whole Disk GPT)")
             .borders(Borders::ALL),
     );
-    f.render_widget(list, area);
+    f.render_widget(list, chunks[1]);
 }
 
 fn render_storage(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
@@ -906,6 +1119,28 @@ fn render_review(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
     } else {
         state.answers.extra_packages.join(", ")
     };
+    let (disk_line, confirm_line) = match &plan.partition_mode {
+        PartitionMode::WholeDisk => (
+            format!(
+                "Disk: {} (Whole Disk GPT: ESP={} Root={})",
+                state.answers.disk.display(),
+                plan.esp_partition.display(),
+                plan.root_partition.display()
+            ),
+            "Press ENTER to wipe target disk and start installation.",
+        ),
+        PartitionMode::ExistingPartitions {
+            esp_partition,
+            root_partition,
+        } => (
+            format!(
+                "Dual Boot (Existing Partitions): ESP={} (preserved)  Root={} (formatted)",
+                esp_partition.display(),
+                root_partition.display()
+            ),
+            "Press ENTER to format root partition and start installation (ESP preserved).",
+        ),
+    };
     let lines = vec![
         Line::from(format!(
             "Source: {} (online repos: {})",
@@ -916,12 +1151,7 @@ fn render_review(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
             },
             state.answers.enable_online_repos
         )),
-        Line::from(format!(
-            "Disk: {} (ESP={} Root={})",
-            state.answers.disk.display(),
-            plan.esp_partition.display(),
-            plan.root_partition.display()
-        )),
+        Line::from(disk_line),
         Line::from(format!(
             "Encryption (LUKS2): {}  •  TPM2: {}  •  Secure Boot: {}",
             plan.encrypt_luks, plan.enable_tpm2, plan.enable_secure_boot
@@ -942,7 +1172,7 @@ fn render_review(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "Press ENTER to wipe target disk and start installation.",
+            confirm_line,
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
@@ -1022,6 +1252,7 @@ mod tests {
         }];
         let mut st = WizardState::new(
             disks,
+            Vec::new(),
             vec![HardwarePackageOption {
                 id: "intel-ucode".into(),
                 label: "Intel CPU Microcode".into(),
@@ -1046,5 +1277,97 @@ mod tests {
         assert_eq!(st.step, WizardStep::Installing);
         assert!(st.start_install_requested);
         assert_eq!(st.answers.extra_packages, vec!["intel-ucode".to_string()]);
+    }
+
+    #[test]
+    fn tui_accepts_spaces_in_luks_passphrase_and_tpm2_pin() {
+        let mut st = WizardState::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            NetworkStatus::default(),
+            true,
+            None,
+        );
+        st.step = WizardStep::StorageOptions;
+
+        // Field 3 = LuksPassphrase
+        st.active_field_idx = 3;
+        for c in "correct horse battery".chars() {
+            st.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(
+            st.answers.luks_passphrase.as_deref(),
+            Some("correct horse battery")
+        );
+
+        // Field 6 = Tpm2Pin
+        st.active_field_idx = 6;
+        for c in "12 34 56".chars() {
+            st.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(st.answers.tpm2_pin.as_deref(), Some("12 34 56"));
+    }
+
+    #[test]
+    fn tui_toggles_existing_partitions_dual_boot_mode() {
+        let disks = vec![BlockDisk {
+            path: "/dev/nvme0n1".into(),
+            name: "nvme0n1".into(),
+            size_bytes: 500 * 1024 * 1024 * 1024,
+            model: "NVMe".into(),
+        }];
+        let parts = vec![
+            BlockPartition {
+                path: "/dev/nvme0n1p1".into(),
+                name: "nvme0n1p1".into(),
+                disk_path: "/dev/nvme0n1".into(),
+                part_num: 1,
+                size_bytes: 512 * 1024 * 1024,
+                fstype: Some("vfat".into()),
+                label: Some("EFI".into()),
+            },
+            BlockPartition {
+                path: "/dev/nvme0n1p5".into(),
+                name: "nvme0n1p5".into(),
+                disk_path: "/dev/nvme0n1".into(),
+                part_num: 5,
+                size_bytes: 100 * 1024 * 1024 * 1024,
+                fstype: Some("btrfs".into()),
+                label: Some("Linux".into()),
+            },
+        ];
+        let mut st = WizardState::new(
+            disks,
+            parts,
+            Vec::new(),
+            true,
+            NetworkStatus::default(),
+            true,
+            None,
+        );
+        st.step = WizardStep::DiskSelect;
+        assert_eq!(st.answers.partition_mode, PartitionMode::WholeDisk);
+
+        // Toggle to ExistingPartitions via 'm'
+        st.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(st.use_existing_partitions);
+        assert_eq!(
+            st.answers.partition_mode,
+            PartitionMode::ExistingPartitions {
+                esp_partition: "/dev/nvme0n1p1".into(),
+                root_partition: "/dev/nvme0n1p5".into(),
+            }
+        );
+
+        let backend = TestBackend::new(100, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &st)).unwrap();
+
+        // Toggle back to WholeDisk via 'm'
+        st.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(!st.use_existing_partitions);
+        assert_eq!(st.answers.partition_mode, PartitionMode::WholeDisk);
     }
 }

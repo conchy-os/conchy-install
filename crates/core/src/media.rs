@@ -278,10 +278,7 @@ pub fn trigger_kexec_just_try() -> Result<()> {
         .context("failed to execute kexec -e")?;
     if !exec_out.status.success() {
         let stderr = String::from_utf8_lossy(&exec_out.stderr).trim().to_string();
-        bail!(
-            "kexec -e failed ({}): {stderr}",
-            exec_out.status
-        );
+        bail!("kexec -e failed ({}): {stderr}", exec_out.status);
     }
     Ok(())
 }

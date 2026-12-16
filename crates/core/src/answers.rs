@@ -4,8 +4,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::plan::PartitionMode;
+
 pub fn default_base_packages() -> Vec<String> {
     [
+        "conchy-base",
         "conchy-desktop",
         "limine",
         "snapper",
@@ -48,6 +51,8 @@ pub struct InstallAnswers {
     pub keymap: String,
     pub timezone: String,
     pub disk: PathBuf,
+    #[serde(default)]
+    pub partition_mode: PartitionMode,
     pub encrypt_luks: bool,
     #[serde(default)]
     pub luks_passphrase: Option<String>,
@@ -114,6 +119,7 @@ impl Default for InstallAnswers {
             keymap: "us".into(),
             timezone: "UTC".into(),
             disk: PathBuf::from("/dev/vda"),
+            partition_mode: PartitionMode::WholeDisk,
             encrypt_luks: false,
             luks_passphrase: None,
             enable_tpm2: false,
@@ -150,8 +156,26 @@ impl InstallAnswers {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.disk.as_os_str().is_empty() {
-            bail!("target disk path cannot be empty");
+        match &self.partition_mode {
+            PartitionMode::WholeDisk => {
+                if self.disk.as_os_str().is_empty() {
+                    bail!("target disk path cannot be empty");
+                }
+            }
+            PartitionMode::ExistingPartitions {
+                esp_partition,
+                root_partition,
+            } => {
+                if esp_partition.as_os_str().is_empty() {
+                    bail!("ESP partition path cannot be empty");
+                }
+                if root_partition.as_os_str().is_empty() {
+                    bail!("root partition path cannot be empty");
+                }
+                if esp_partition == root_partition {
+                    bail!("ESP and root partitions must be different");
+                }
+            }
         }
         if self.hostname.is_empty()
             || !self

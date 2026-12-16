@@ -327,6 +327,17 @@ pub fn recommended_hardware_options(probe: &HardwareProbe) -> Vec<HardwarePackag
         });
     }
 
+    if probe.is_xiaomi_tm2424 {
+        opts.push(HardwarePackageOption {
+            id: "xiaomi-tm2424-fprint".into(),
+            label: "Goodix MOC 27c6:6890 Fingerprint Driver".into(),
+            reason: "Xiaomi TM2424 detected (patched libfprint for Goodix 27c6:6890)".into(),
+            packages: vec!["libfprint-goodix-27c6".into()],
+            enabled: true,
+            requires_nonfree: false,
+        });
+    }
+
     if probe.has_battery {
         opts.push(HardwarePackageOption {
             id: "conchy-laptop".into(),

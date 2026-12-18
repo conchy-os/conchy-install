@@ -309,19 +309,25 @@ pub fn recommended_hardware_options(probe: &HardwareProbe) -> Vec<HardwarePackag
     if probe.has_intel_panther_lake || probe.is_xiaomi_tm2424 {
         let reason = match (probe.has_intel_panther_lake, probe.is_xiaomi_tm2424) {
             (true, true) => {
-                "Intel Panther Lake + Xiaomi TM2424 detected (requires Linux 7.3+ for audio/WMI)"
+                "Intel Panther Lake + Xiaomi TM2424 detected (requires Linux 7.3+ for audio/WMI/touchscreen)"
             }
             (true, false) => {
-                "Intel Panther Lake GPU detected (requires Linux 7.3+ for audio/GPU support)"
+                "Intel Panther Lake GPU detected (requires Linux 7.3+ for audio/GPU/touchscreen support)"
             }
-            (false, true) => "Xiaomi TM2424 detected (requires Linux 7.3+ for audio/WMI)",
+            (false, true) => {
+                "Xiaomi TM2424 detected (requires Linux 7.3+ for audio/WMI/touchscreen)"
+            }
             (false, false) => unreachable!(),
         };
         opts.push(HardwarePackageOption {
             id: "linux-mainline".into(),
-            label: "Linux Mainline Kernel (7.3+)".into(),
+            label: "Linux Mainline Kernel (7.3+) + Intel THC Touchscreen".into(),
             reason: reason.into(),
-            packages: vec!["linux-mainline".into()],
+            packages: vec![
+                "linux-mainline".into(),
+                "linux-mainline-headers".into(),
+                "intel-thc-hid-dkms".into(),
+            ],
             enabled: true,
             requires_nonfree: false,
         });
@@ -468,6 +474,9 @@ mod tests {
         assert!(pkgs.contains(&"mesa-vulkan-intel".to_string()));
         assert!(pkgs.contains(&"sof-firmware".to_string()));
         assert!(pkgs.contains(&"linux-mainline".to_string()));
+        assert!(pkgs.contains(&"linux-mainline-headers".to_string()));
+        assert!(pkgs.contains(&"intel-thc-hid-dkms".to_string()));
+        assert!(pkgs.contains(&"libfprint-goodix-27c6".to_string()));
     }
 
     #[test]
@@ -490,5 +499,7 @@ mod tests {
         let opts = recommended_hardware_options(&probe);
         let pkgs = collect_selected_hardware_packages(&opts);
         assert!(pkgs.contains(&"linux-mainline".to_string()));
+        assert!(pkgs.contains(&"intel-thc-hid-dkms".to_string()));
+        assert!(pkgs.contains(&"libfprint-goodix-27c6".to_string()));
     }
 }

@@ -41,6 +41,7 @@ pub struct InstallPlan {
     pub enable_tpm2: bool,
     pub tpm2_pcrs: String,
     pub enable_secure_boot: bool,
+    pub optional_software: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +138,7 @@ pub fn build_install_plan(answers: &InstallAnswers) -> InstallPlan {
         enable_tpm2: answers.enable_tpm2,
         tpm2_pcrs: answers.tpm2_pcrs.clone(),
         enable_secure_boot: answers.enable_secure_boot,
+        optional_software: answers.optional_software.clone(),
     }
 }
 

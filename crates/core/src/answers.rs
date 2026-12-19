@@ -80,6 +80,8 @@ pub struct InstallAnswers {
     #[serde(default)]
     pub extra_packages: Vec<String>,
     #[serde(default)]
+    pub optional_software: Vec<String>,
+    #[serde(default)]
     pub install_source: InstallSource,
     #[serde(default)]
     pub enable_online_repos: bool,
@@ -136,6 +138,7 @@ impl Default for InstallAnswers {
             password: String::new(),
             packages: default_base_packages(),
             extra_packages: Vec::new(),
+            optional_software: Vec::new(),
             install_source: InstallSource::Auto,
             enable_online_repos: false,
             skip_media_verify: false,
@@ -215,6 +218,11 @@ impl InstallAnswers {
         }
         if self.packages.is_empty() {
             bail!("package list cannot be empty");
+        }
+        for id in &self.optional_software {
+            if crate::software::find_optional_software(id).is_none() {
+                bail!("unknown optional_software id '{id}'");
+            }
         }
         Ok(())
     }

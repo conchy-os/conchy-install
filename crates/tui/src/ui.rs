@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use conchy_install_core::{
     BlockDisk, BlockPartition, HardwarePackageOption, InstallAnswers, MediaVerifyState,
-    NetworkStatus, PartitionMode, StreamProgress, WifiNetwork, build_install_plan,
-    collect_selected_hardware_packages,
+    NetworkStatus, OptionalSoftwareOption, PartitionMode, SoftwareCategory, StreamProgress,
+    WifiNetwork, build_install_plan, collect_selected_hardware_packages,
+    collect_selected_optional_software_ids, optional_software_catalog,
 };
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -19,6 +20,7 @@ pub enum WizardStep {
     DiskSelect,
     StorageOptions,
     HardwareNetwork,
+    OptionalSoftware,
     AccountHost,
     Review,
     Installing,
@@ -49,6 +51,7 @@ pub struct WizardState {
     pub selected_esp_idx: usize,
     pub selected_root_idx: usize,
     pub hw_options: Vec<HardwarePackageOption>,
+    pub optional_software_options: Vec<OptionalSoftwareOption>,
     pub extra_packages_input: String,
     pub has_btrfs_image: bool,
     pub media_verify: MediaVerifyState,
@@ -111,6 +114,7 @@ impl WizardState {
             selected_esp_idx,
             selected_root_idx,
             hw_options,
+            optional_software_options: optional_software_catalog(),
             extra_packages_input: String::new(),
             has_btrfs_image,
             media_verify: MediaVerifyState::NotApplicable,
@@ -144,6 +148,8 @@ impl WizardState {
             }
         }
         self.answers.extra_packages = extras;
+        self.answers.optional_software =
+            collect_selected_optional_software_ids(&self.optional_software_options);
     }
 
     fn sync_partition_mode(&mut self) {
@@ -180,6 +186,11 @@ impl WizardState {
     fn hw_field_count(&self) -> usize {
         // N hardware options + online repos toggle + extra packages input
         self.hw_options.len() + 2
+    }
+
+    fn optional_software_field_count(&self) -> usize {
+        // N optional software items + Continue row
+        self.optional_software_options.len() + 1
     }
 
     pub fn active_text_field(&self) -> Option<TextField> {
@@ -300,6 +311,10 @@ impl WizardState {
                     let count = self.hw_field_count();
                     self.active_field_idx = (self.active_field_idx + 1) % count;
                 }
+                WizardStep::OptionalSoftware => {
+                    let count = self.optional_software_field_count();
+                    self.active_field_idx = (self.active_field_idx + 1) % count;
+                }
                 WizardStep::AccountHost => {
                     self.active_field_idx = (self.active_field_idx + 1) % 3;
                 }
@@ -334,6 +349,10 @@ impl WizardState {
                 }
                 WizardStep::HardwareNetwork => {
                     let count = self.hw_field_count();
+                    self.active_field_idx = (self.active_field_idx + count - 1) % count;
+                }
+                WizardStep::OptionalSoftware => {
+                    let count = self.optional_software_field_count();
                     self.active_field_idx = (self.active_field_idx + count - 1) % count;
                 }
                 WizardStep::AccountHost => {
@@ -372,6 +391,14 @@ impl WizardState {
                     opt.enabled = !opt.enabled;
                 } else if self.active_field_idx == self.hw_options.len() {
                     self.answers.enable_online_repos = !self.answers.enable_online_repos;
+                }
+            }
+            KeyCode::Char(' ') | KeyCode::Enter if self.step == WizardStep::OptionalSoftware => {
+                if self.active_field_idx < self.optional_software_options.len() {
+                    let opt = &mut self.optional_software_options[self.active_field_idx];
+                    opt.enabled = !opt.enabled;
+                } else {
+                    self.next_step();
                 }
             }
             KeyCode::Left => self.prev_step(),
@@ -443,7 +470,8 @@ impl WizardState {
             WizardStep::DiskSelect => WizardStep::LocaleKeymap,
             WizardStep::StorageOptions => WizardStep::DiskSelect,
             WizardStep::HardwareNetwork => WizardStep::StorageOptions,
-            WizardStep::AccountHost => WizardStep::HardwareNetwork,
+            WizardStep::OptionalSoftware => WizardStep::HardwareNetwork,
+            WizardStep::AccountHost => WizardStep::OptionalSoftware,
             WizardStep::Review => WizardStep::AccountHost,
             other => other,
         };
@@ -467,7 +495,8 @@ impl WizardState {
                 self.step = WizardStep::StorageOptions;
             }
             WizardStep::StorageOptions => self.step = WizardStep::HardwareNetwork,
-            WizardStep::HardwareNetwork => self.step = WizardStep::AccountHost,
+            WizardStep::HardwareNetwork => self.step = WizardStep::OptionalSoftware,
+            WizardStep::OptionalSoftware => self.step = WizardStep::AccountHost,
             WizardStep::AccountHost => match self.answers.validate() {
                 Ok(()) => {
                     self.prepare_answers_for_install();
@@ -554,6 +583,7 @@ pub fn render(f: &mut Frame<'_>, state: &WizardState) {
         WizardStep::DiskSelect => render_disks(f, chunks[1], state),
         WizardStep::StorageOptions => render_storage(f, chunks[1], state),
         WizardStep::HardwareNetwork => render_hardware_network(f, chunks[1], state),
+        WizardStep::OptionalSoftware => render_optional_software(f, chunks[1], state),
         WizardStep::AccountHost => render_account(f, chunks[1], state),
         WizardStep::Review => render_review(f, chunks[1], state),
         WizardStep::Installing | WizardStep::Done => render_progress(f, chunks[1], state),
@@ -579,6 +609,10 @@ pub fn render(f: &mut Frame<'_>, state: &WizardState) {
     } else if state.step == WizardStep::HardwareNetwork {
         Line::from(
             "Up/Down = select  •  Space = toggle  •  W = Wi-Fi  •  Left = back  •  Enter = next",
+        )
+    } else if state.step == WizardStep::OptionalSoftware {
+        Line::from(
+            "Up/Down = select  •  Space/Enter = toggle  •  Right = next  •  Left = back  •  Esc = quit",
         )
     } else {
         Line::from(
@@ -714,7 +748,7 @@ fn render_locale(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
     ];
     let p = Paragraph::new(lines).block(
         Block::default()
-            .title("Step 1/6: Language (EN/RU), Keymap & Timezone")
+            .title("Step 1/7: Language (EN/RU), Keymap & Timezone")
             .borders(Borders::ALL),
     );
     f.render_widget(p, area);
@@ -749,7 +783,7 @@ fn render_disks(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
     };
     let mode_bar = Paragraph::new(mode_text).block(
         Block::default()
-            .title("Step 2/6: Partitioning Mode")
+            .title("Step 2/7: Partitioning Mode")
             .borders(Borders::ALL),
     );
     f.render_widget(mode_bar, chunks[0]);
@@ -944,7 +978,7 @@ fn render_storage(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
     ];
     let p = Paragraph::new(lines).block(
         Block::default()
-            .title("Step 3/6: Btrfs, LUKS2, TPM2+PIN & Secure Boot")
+            .title("Step 3/7: Btrfs, LUKS2, TPM2+PIN & Secure Boot")
             .borders(Borders::ALL),
     );
     f.render_widget(p, area);
@@ -1013,7 +1047,7 @@ fn render_hardware_network(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
 
     let p = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
         Block::default()
-            .title("Step 4/6: Detected Hardware Drivers & Optional Network")
+            .title("Step 4/7: Detected Hardware Drivers & Optional Network")
             .borders(Borders::ALL),
     );
     f.render_widget(p, area);
@@ -1021,6 +1055,113 @@ fn render_hardware_network(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
 
 fn hw_online_idx(state: &WizardState) -> usize {
     state.hw_options.len()
+}
+
+fn render_optional_software(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
+    let selected_count = state
+        .optional_software_options
+        .iter()
+        .filter(|o| o.enabled)
+        .count();
+    let net_note = if state.network_status.online {
+        "Online: will install best-effort during setup; any blocked/failed item defers to conchy-finish-apps"
+    } else {
+        "Offline: selected items will be queued in /usr/local/bin/conchy-finish-apps"
+    };
+
+    let mut lines: Vec<Line<'_>> = vec![
+        Line::from(Span::styled(
+            format!("Selected: {selected_count}  •  {net_note}"),
+            Style::default().fg(if state.network_status.online {
+                Color::Green
+            } else {
+                Color::Gray
+            }),
+        )),
+        Line::from(""),
+    ];
+
+    let mut current_category: Option<SoftwareCategory> = None;
+    let mut active_line_idx: usize = 0;
+
+    for (idx, opt) in state.optional_software_options.iter().enumerate() {
+        if current_category != Some(opt.category) {
+            current_category = Some(opt.category);
+            lines.push(Line::from(Span::styled(
+                format!(" {} ", opt.category.title()),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+
+        let active = state.active_field_idx == idx;
+        if active {
+            active_line_idx = lines.len();
+        }
+        let marker = if active { ">" } else { " " };
+        let check = if opt.enabled { "[x]" } else { "[ ]" };
+        let row_style = if active {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else if opt.enabled {
+            Style::default().fg(Color::Green)
+        } else {
+            Style::default()
+        };
+        let tag_color = if opt.source_tag.starts_with("[XBPS") {
+            Color::Green
+        } else if opt.source_tag.starts_with("[Flatpak") {
+            Color::Magenta
+        } else {
+            Color::Cyan
+        };
+        let tag_style = if active {
+            row_style
+        } else {
+            Style::default().fg(tag_color)
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {marker} {check} {} ", opt.label), row_style),
+            Span::styled(opt.source_tag.clone(), tag_style),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+    let continue_active = state.active_field_idx == state.optional_software_options.len();
+    if continue_active {
+        active_line_idx = lines.len();
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            " {} [ Continue to User & Hostname -> ]  (or press Right anytime)",
+            if continue_active { ">" } else { " " }
+        ),
+        if continue_active {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Green)
+        },
+    )));
+
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let max_scroll = lines.len().saturating_sub(inner_height);
+    let scroll_y = if inner_height == 0 || active_line_idx + 2 <= inner_height {
+        0
+    } else {
+        (active_line_idx + 2 - inner_height).min(max_scroll)
+    };
+
+    let p = Paragraph::new(lines).scroll((scroll_y as u16, 0)).block(
+        Block::default()
+            .title("Step 5/7: Optional Software & AI Tools (all unchecked by default)")
+            .borders(Borders::ALL),
+    );
+    f.render_widget(p, area);
 }
 
 fn render_wifi_modal(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
@@ -1105,7 +1246,7 @@ fn render_account(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
     ];
     let p = Paragraph::new(lines).block(
         Block::default()
-            .title("Step 5/6: User & Hostname")
+            .title("Step 6/7: User & Hostname")
             .borders(Borders::ALL),
     );
     f.render_widget(p, area);
@@ -1118,6 +1259,16 @@ fn render_review(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
         "none (base desktop image only)".to_string()
     } else {
         state.answers.extra_packages.join(", ")
+    };
+    let opt_sw = if state.answers.optional_software.is_empty() {
+        "none (fast pure base desktop)".to_string()
+    } else if state.network_status.online {
+        state.answers.optional_software.join(", ")
+    } else {
+        format!(
+            "{} (offline: deferred to conchy-finish-apps)",
+            state.answers.optional_software.join(", ")
+        )
     };
     let (disk_line, confirm_line) = match &plan.partition_mode {
         PartitionMode::WholeDisk => (
@@ -1162,6 +1313,7 @@ fn render_review(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
             plan.enable_hibernation, plan.swap_size_mib
         )),
         Line::from(format!("Hardware / Extra delta packages: {hw_pkgs}")),
+        Line::from(format!("Optional software: {opt_sw}")),
         Line::from(format!(
             "User: {}@{}  •  Locale: {} (ru_RU={})  •  TZ: {}",
             state.answers.username,
@@ -1180,7 +1332,7 @@ fn render_review(f: &mut Frame<'_>, area: Rect, state: &WizardState) {
     ];
     let p = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
         Block::default()
-            .title("Step 6/6: Review & Confirm")
+            .title("Step 7/7: Review & Confirm")
             .borders(Borders::ALL),
     );
     f.render_widget(p, area);
@@ -1270,13 +1422,67 @@ mod tests {
         let backend = TestBackend::new(100, 28);
         let mut terminal = Terminal::new(backend).unwrap();
 
-        for _ in 0..7 {
+        for _ in 0..8 {
             terminal.draw(|f| render(f, &st)).unwrap();
-            st.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            let advance_key = if st.step == WizardStep::OptionalSoftware {
+                KeyCode::Right
+            } else {
+                KeyCode::Enter
+            };
+            st.handle_key(KeyEvent::new(advance_key, KeyModifiers::NONE));
         }
         assert_eq!(st.step, WizardStep::Installing);
         assert!(st.start_install_requested);
         assert_eq!(st.answers.extra_packages, vec!["intel-ucode".to_string()]);
+        assert!(st.answers.optional_software.is_empty());
+    }
+
+    #[test]
+    fn tui_optional_software_toggles_with_space_and_enter_and_scrolls() {
+        let mut st = WizardState::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            true,
+            NetworkStatus::default(),
+            true,
+            None,
+        );
+        st.answers.password = "pw".into();
+        st.step = WizardStep::OptionalSoftware;
+        assert!(st.optional_software_options.iter().all(|o| !o.enabled));
+
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // Toggle item 0 (libreoffice) with Space
+        st.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(st.optional_software_options[0].enabled);
+
+        // Move down to item 1 (onlyoffice) and toggle with Enter
+        st.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        st.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(st.optional_software_options[1].enabled);
+        assert_eq!(st.step, WizardStep::OptionalSoftware);
+
+        // Navigate down through all remaining items to Continue row and render each
+        for _ in 1..st.optional_software_options.len() {
+            st.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            terminal.draw(|f| render(f, &st)).unwrap();
+        }
+        // Now on Continue row (len): Enter advances to AccountHost
+        assert_eq!(st.active_field_idx, st.optional_software_options.len());
+        st.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(st.step, WizardStep::AccountHost);
+
+        // Advance to Review and check answers.optional_software
+        st.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(st.step, WizardStep::Review);
+        assert_eq!(
+            st.answers.optional_software,
+            vec!["libreoffice".to_string(), "onlyoffice".to_string()]
+        );
+        terminal.draw(|f| render(f, &st)).unwrap();
     }
 
     #[test]

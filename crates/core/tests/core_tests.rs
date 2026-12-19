@@ -185,3 +185,37 @@ fn dry_run_install_and_sysfs_disk_listing_work() {
     let log = fs::read_to_string(&log_path).unwrap();
     assert!(log.contains("Dry-run enabled"));
 }
+
+#[test]
+fn optional_software_answers_validate_and_dry_run_logs_selection() {
+    let tmp = TempDir::new().unwrap();
+    let log_path = tmp.path().join("var/log/conchy-install.log");
+
+    let valid = InstallAnswers {
+        password: "pw".into(),
+        log_path: log_path.clone(),
+        optional_software: vec![
+            "libreoffice".into(),
+            "onlyoffice".into(),
+            "claude-code".into(),
+            "zcode".into(),
+        ],
+        ..Default::default()
+    };
+    valid.validate().unwrap();
+    let mut events = Vec::new();
+    let plan = execute_install(&valid, true, |s| events.push(s.to_string())).unwrap();
+    assert_eq!(plan.optional_software, valid.optional_software);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.contains("Selected optional software (4)") && e.contains("onlyoffice"))
+    );
+
+    let invalid = InstallAnswers {
+        password: "pw".into(),
+        optional_software: vec!["nonexistent-app".into()],
+        ..Default::default()
+    };
+    assert!(invalid.validate().is_err());
+}

@@ -15,7 +15,18 @@ use crate::media::{
     MediaVerifyState, StreamProgress, discover_live_media, generate_fresh_uuid,
     stream_image_to_device, verify_live_media,
 };
+use crate::network::check_network_status;
 use crate::plan::{InstallPlan, PartitionMode, build_install_plan, render_target_configs};
+use crate::software::{
+    FLATHUB_REPO_URL, FinishAppsConfig, OptionalSoftwareOption, SoftwareInstallMethod,
+    render_zcode_install_script, resolve_optional_software, write_finish_apps_artifacts,
+};
+
+pub const DEFAULT_USER_GROUPS: &[&str] = &[
+    "wheel", "video", "input", "audio", "network", "_seatd", "docker",
+];
+
+pub const OPTIONAL_RUNIT_SERVICES: &[&str] = &["docker", "bluetoothd"];
 
 #[derive(Debug, Clone)]
 pub enum InstallEvent {
@@ -170,6 +181,13 @@ where
             "Generated limine.conf ({} bytes)",
             cfgs.limine_conf.len()
         ));
+        if !answers.optional_software.is_empty() {
+            step!(&format!(
+                "Selected optional software ({}): {}",
+                answers.optional_software.len(),
+                answers.optional_software.join(", ")
+            ));
+        }
         step!("Dry-run completed cleanly.");
         return Ok(plan);
     }
@@ -843,16 +861,7 @@ where
         );
     }
 
-    let user_cmd = format!(
-        "PATH=/usr/sbin:/usr/bin:/sbin:/bin; \
-         if ! id -u {u} >/dev/null 2>&1; then \
-           gs=''; for g in wheel video input audio network _seatd; do \
-             grep -q \"^$g:\" /etc/group && gs=\"${{gs:+$gs,}}$g\"; \
-           done; \
-           if [ -n \"$gs\" ]; then useradd -m -G \"$gs\" -s /bin/bash {u}; else useradd -m -s /bin/bash {u}; fi; \
-         fi",
-        u = answers.username
-    );
+    let user_cmd = build_useradd_command(&answers.root_mount, &answers.username);
     run_checked(
         "chroot",
         &[&root_str, "/bin/sh", "-c", &user_cmd],
@@ -872,6 +881,21 @@ where
             &mut logger,
         )?;
     }
+
+    let enabled_services = enable_optional_runit_services(&answers.root_mount)?;
+    if !enabled_services.is_empty() {
+        step!(&format!(
+            "Enabled runit services: {}",
+            enabled_services.join(", ")
+        ));
+    }
+
+    let finish_apps_note = install_optional_software_best_effort(
+        answers,
+        live_media.as_ref().and_then(|m| m.local_repo.as_deref()),
+        &mut logger,
+        &mut on_event,
+    );
 
     if answers.root_mount.join("usr/bin/snapper").exists() {
         run_checked(
@@ -984,8 +1008,508 @@ where
 
     step!("Unmounting target filesystems");
     guard.unmount_all();
+    if let Some(note) = finish_apps_note {
+        step!(&note);
+    }
     step!("Conchy OS installation finished cleanly.");
     Ok(plan)
+}
+
+/// Returns `/usr/bin/fish` if present inside `root_mount`, otherwise falls back to `/bin/bash`.
+pub fn resolve_user_login_shell(root_mount: &Path) -> &'static str {
+    if root_mount.join("usr/bin/fish").symlink_metadata().is_ok() {
+        "/usr/bin/fish"
+    } else {
+        "/bin/bash"
+    }
+}
+
+/// Filters [`DEFAULT_USER_GROUPS`] (including `docker`) to groups present in `<root>/etc/group`.
+pub fn filter_existing_user_groups(root_mount: &Path) -> Vec<&'static str> {
+    let group_file = root_mount.join("etc/group");
+    let Ok(content) = fs::read_to_string(&group_file) else {
+        return Vec::new();
+    };
+    let present: HashSet<&str> = content
+        .lines()
+        .filter_map(|line| line.split(':').next())
+        .collect();
+    DEFAULT_USER_GROUPS
+        .iter()
+        .copied()
+        .filter(|g| present.contains(g))
+        .collect()
+}
+
+/// Builds the chroot `useradd` command using the resolved login shell and existing target groups.
+pub fn build_useradd_command(root_mount: &Path, username: &str) -> String {
+    let shell = resolve_user_login_shell(root_mount);
+    let groups = filter_existing_user_groups(root_mount);
+    if groups.is_empty() {
+        format!(
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin; \
+             if ! id -u {username} >/dev/null 2>&1; then \
+               useradd -m -s {shell} {username}; \
+             fi"
+        )
+    } else {
+        let joined = groups.join(",");
+        format!(
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin; \
+             if ! id -u {username} >/dev/null 2>&1; then \
+               useradd -m -G {joined} -s {shell} {username}; \
+             fi"
+        )
+    }
+}
+
+/// Enables optional runit services (`docker`, `bluetoothd`) in `<root>/etc/runit/runsvdir/default`
+/// when their service directories exist under `<root>/etc/sv/`.
+pub fn enable_optional_runit_services(root_mount: &Path) -> Result<Vec<String>> {
+    let sv_dir = root_mount.join("etc/sv");
+    let runsvdir = root_mount.join("etc/runit/runsvdir/default");
+    let mut enabled = Vec::new();
+
+    for svc in OPTIONAL_RUNIT_SERVICES {
+        if sv_dir.join(svc).is_dir() {
+            fs::create_dir_all(&runsvdir)?;
+            let link_path = runsvdir.join(svc);
+            if link_path.symlink_metadata().is_err() {
+                std::os::unix::fs::symlink(format!("/etc/sv/{svc}"), &link_path)?;
+            }
+            enabled.push((*svc).to_string());
+        }
+    }
+
+    Ok(enabled)
+}
+
+enum SavedResolvConf {
+    None,
+    File(Vec<u8>),
+    Symlink(PathBuf),
+}
+
+struct ChrootResolvConfGuard {
+    target: PathBuf,
+    saved: SavedResolvConf,
+}
+
+impl ChrootResolvConfGuard {
+    fn install(root_mount: &Path) -> Option<Self> {
+        let host_bytes = fs::read("/etc/resolv.conf").ok()?;
+        let target = root_mount.join("etc/resolv.conf");
+        let saved = match target.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link_target = fs::read_link(&target).ok()?;
+                let _ = fs::remove_file(&target);
+                SavedResolvConf::Symlink(link_target)
+            }
+            Ok(_) => {
+                let bytes = fs::read(&target).ok()?;
+                let _ = fs::remove_file(&target);
+                SavedResolvConf::File(bytes)
+            }
+            Err(_) => SavedResolvConf::None,
+        };
+        if let Some(parent) = target.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if fs::write(&target, host_bytes).is_err() {
+            return None;
+        }
+        Some(Self { target, saved })
+    }
+}
+
+impl Drop for ChrootResolvConfGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.target);
+        match &self.saved {
+            SavedResolvConf::None => {}
+            SavedResolvConf::File(bytes) => {
+                let _ = fs::write(&self.target, bytes);
+            }
+            SavedResolvConf::Symlink(link_target) => {
+                let _ = std::os::unix::fs::symlink(link_target, &self.target);
+            }
+        }
+    }
+}
+
+fn is_network_available() -> bool {
+    let status = check_network_status();
+    if status.online {
+        return true;
+    }
+    if !status.nmcli_available
+        && let Ok(entries) = fs::read_dir("/sys/class/net")
+    {
+        for entry in entries.flatten() {
+            if entry.file_name() == "lo" {
+                continue;
+            }
+            if let Ok(state) = fs::read_to_string(entry.path().join("operstate"))
+                && state.trim().eq_ignore_ascii_case("up")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_optional_xbps_repositories(
+    configured: &[String],
+    discovered_local_repo: Option<&Path>,
+    network_online: bool,
+) -> Vec<String> {
+    if network_online {
+        return resolve_repositories(configured, discovered_local_repo, true);
+    }
+    let mut local_only = Vec::new();
+    for repo in configured {
+        if !repo.starts_with("http://")
+            && !repo.starts_with("https://")
+            && Path::new(repo).is_dir()
+            && !local_only.contains(repo)
+        {
+            local_only.push(repo.clone());
+        }
+    }
+    if let Some(local) = discovered_local_repo {
+        let s = local.to_string_lossy().into_owned();
+        if local.is_dir() && !local_only.contains(&s) {
+            local_only.push(s);
+        }
+    }
+    for local in [
+        "/run/initramfs/live/LiveOS/conchy-repo",
+        "/var/cache/conchy-repo",
+        "/opt/conchy/repo",
+        "/run/initramfs/live/conchy-repo",
+    ] {
+        let s = local.to_string();
+        if Path::new(local).is_dir() && !local_only.contains(&s) {
+            local_only.push(s);
+        }
+    }
+    local_only
+}
+
+fn run_chroot_as_user_script(
+    root_mount: &Path,
+    username: &str,
+    script_body: &str,
+    logger: &mut InstallLogger,
+) -> i32 {
+    let script_host_path = root_mount.join("tmp/.conchy-opt-app.sh");
+    let script_contents = format!(
+        "#!/usr/bin/env bash\n\
+         export HOME=\"/home/{username}\"\n\
+         export USER=\"{username}\"\n\
+         export LOGNAME=\"{username}\"\n\
+         export PATH=\"/home/{username}/.local/bin:/home/{username}/.opencode/bin:/home/{username}/.antigravity/bin:/usr/local/bin:/usr/bin:/bin\"\n\
+         {script_body}\n"
+    );
+    if fs::write(&script_host_path, script_contents).is_err() {
+        return -1;
+    }
+    let _ = fs::set_permissions(&script_host_path, fs::Permissions::from_mode(0o644));
+
+    let root_str = root_mount.to_string_lossy().into_owned();
+    let has_timeout = root_mount
+        .join("usr/bin/timeout")
+        .symlink_metadata()
+        .is_ok();
+    let su_bin = if root_mount.join("usr/bin/su").symlink_metadata().is_ok() {
+        "/usr/bin/su"
+    } else {
+        "/bin/su"
+    };
+    let rc = if has_timeout {
+        run_cmd(
+            "chroot",
+            &[
+                &root_str,
+                "/usr/bin/timeout",
+                "180",
+                su_bin,
+                "-s",
+                "/bin/bash",
+                username,
+                "-c",
+                "bash /tmp/.conchy-opt-app.sh",
+            ],
+            logger,
+        )
+    } else {
+        run_cmd(
+            "chroot",
+            &[
+                &root_str,
+                su_bin,
+                "-s",
+                "/bin/bash",
+                username,
+                "-c",
+                "bash /tmp/.conchy-opt-app.sh",
+            ],
+            logger,
+        )
+    };
+    let _ = fs::remove_file(&script_host_path);
+    rc
+}
+
+fn install_optional_software_best_effort<F>(
+    answers: &InstallAnswers,
+    local_repo: Option<&Path>,
+    logger: &mut InstallLogger,
+    on_event: &mut F,
+) -> Option<String>
+where
+    F: FnMut(InstallEvent),
+{
+    macro_rules! emit {
+        ($msg:expr) => {{
+            let msg_s: &str = $msg;
+            logger.line(msg_s);
+            on_event(InstallEvent::Step(msg_s.to_string()));
+        }};
+    }
+
+    let has_flatpak = answers
+        .root_mount
+        .join("usr/bin/flatpak")
+        .symlink_metadata()
+        .is_ok();
+    let selected_items = resolve_optional_software(&answers.optional_software);
+    let onlyoffice_selected = selected_items.iter().any(|item| item.id == "onlyoffice");
+    let network_online = is_network_available();
+    let root_str = answers.root_mount.to_string_lossy().into_owned();
+
+    let _resolv_guard = if network_online && (has_flatpak || !selected_items.is_empty()) {
+        ChrootResolvConfGuard::install(&answers.root_mount)
+    } else {
+        None
+    };
+
+    let mut flathub_configured = false;
+    if has_flatpak && network_online {
+        emit!("Configuring Flathub Flatpak remote (best-effort)");
+        let rc = run_cmd(
+            "chroot",
+            &[
+                &root_str,
+                "/usr/bin/flatpak",
+                "remote-add",
+                "--if-not-exists",
+                "flathub",
+                FLATHUB_REPO_URL,
+            ],
+            logger,
+        );
+        if rc == 0 {
+            flathub_configured = true;
+        } else {
+            emit!(
+                "Warning: Flathub remote setup failed (deferred to /usr/local/bin/conchy-finish-apps)"
+            );
+        }
+    }
+
+    let mut pending_items: Vec<OptionalSoftwareOption> = Vec::new();
+    if !selected_items.is_empty() {
+        let installed_xbps = query_installed_packages(&answers.root_mount);
+        let xbps_repos =
+            resolve_optional_xbps_repositories(&answers.repositories, local_repo, network_online);
+        let mut xbps_keys_copied = false;
+
+        for item in &selected_items {
+            match &item.method {
+                SoftwareInstallMethod::Xbps { packages } => {
+                    let missing = filter_missing_packages(packages, &installed_xbps);
+                    if missing.is_empty() {
+                        emit!(&format!(
+                            "Optional software '{}' already installed",
+                            item.display_label()
+                        ));
+                        continue;
+                    }
+                    if xbps_repos.is_empty() {
+                        emit!(&format!(
+                            "Offline: deferring '{}' to /usr/local/bin/conchy-finish-apps",
+                            item.display_label()
+                        ));
+                        pending_items.push(item.clone());
+                        continue;
+                    }
+                    if !xbps_keys_copied {
+                        let _ = copy_host_xbps_keys(&answers.root_mount);
+                        xbps_keys_copied = true;
+                    }
+                    emit!(&format!(
+                        "Installing optional software '{}' (best-effort)",
+                        item.display_label()
+                    ));
+                    if run_xbps_install(
+                        &answers.root_mount,
+                        answers.xbps_cachedir.as_deref(),
+                        &xbps_repos,
+                        &missing,
+                        logger,
+                    )
+                    .is_err()
+                    {
+                        emit!(&format!(
+                            "Deferred '{}' to /usr/local/bin/conchy-finish-apps (unavailable offline / network error)",
+                            item.display_label()
+                        ));
+                        pending_items.push(item.clone());
+                    }
+                }
+                SoftwareInstallMethod::Flatpak {
+                    app_id,
+                    system_override_args,
+                } => {
+                    if !has_flatpak || !network_online || !flathub_configured {
+                        emit!(&format!(
+                            "Deferred '{}' to /usr/local/bin/conchy-finish-apps",
+                            item.display_label()
+                        ));
+                        pending_items.push(item.clone());
+                        continue;
+                    }
+                    emit!(&format!(
+                        "Installing Flatpak '{}' (best-effort)",
+                        item.display_label()
+                    ));
+                    let rc = run_cmd(
+                        "chroot",
+                        &[
+                            &root_str,
+                            "/usr/bin/flatpak",
+                            "install",
+                            "-y",
+                            "--noninteractive",
+                            "flathub",
+                            app_id,
+                        ],
+                        logger,
+                    );
+                    if rc != 0 {
+                        emit!(&format!(
+                            "Deferred '{}' to /usr/local/bin/conchy-finish-apps (Flatpak install failed)",
+                            item.display_label()
+                        ));
+                        pending_items.push(item.clone());
+                        continue;
+                    }
+                    if !system_override_args.is_empty() {
+                        let mut ov_args = vec![root_str.as_str(), "/usr/bin/flatpak"];
+                        ov_args.extend(system_override_args.iter().map(String::as_str));
+                        let ov_rc = run_cmd("chroot", &ov_args, logger);
+                        if ov_rc != 0 {
+                            emit!(&format!(
+                                "Warning: Flatpak HiDPI override for '{}' failed (will retry in conchy-finish-apps)",
+                                item.display_label()
+                            ));
+                            pending_items.push(item.clone());
+                        }
+                    }
+                }
+                SoftwareInstallMethod::OnlineScript { command, .. } => {
+                    if !network_online {
+                        emit!(&format!(
+                            "Offline: deferring '{}' to /usr/local/bin/conchy-finish-apps",
+                            item.display_label()
+                        ));
+                        pending_items.push(item.clone());
+                        continue;
+                    }
+                    emit!(&format!(
+                        "Installing '{}' as user '{}' (best-effort)",
+                        item.display_label(),
+                        answers.username
+                    ));
+                    let rc = run_chroot_as_user_script(
+                        &answers.root_mount,
+                        &answers.username,
+                        command,
+                        logger,
+                    );
+                    if rc != 0 {
+                        emit!(&format!(
+                            "Deferred '{}' to /usr/local/bin/conchy-finish-apps (network/geo-block error)",
+                            item.display_label()
+                        ));
+                        pending_items.push(item.clone());
+                    }
+                }
+                SoftwareInstallMethod::ZCodeDeb { url } => {
+                    if !network_online {
+                        emit!(&format!(
+                            "Offline: deferring '{}' to /usr/local/bin/conchy-finish-apps",
+                            item.display_label()
+                        ));
+                        pending_items.push(item.clone());
+                        continue;
+                    }
+                    emit!(&format!(
+                        "Installing '{}' as user '{}' (best-effort)",
+                        item.display_label(),
+                        answers.username
+                    ));
+                    let script = render_zcode_install_script(url);
+                    let rc = run_chroot_as_user_script(
+                        &answers.root_mount,
+                        &answers.username,
+                        &script,
+                        logger,
+                    );
+                    if rc != 0 {
+                        emit!(&format!(
+                            "Deferred '{}' to /usr/local/bin/conchy-finish-apps (download/extract failed)",
+                            item.display_label()
+                        ));
+                        pending_items.push(item.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let needs_flathub_in_finish = has_flatpak && !flathub_configured;
+    if !pending_items.is_empty() || needs_flathub_in_finish {
+        let cfg = FinishAppsConfig {
+            username: &answers.username,
+            configure_flathub: needs_flathub_in_finish,
+            pending_items: &pending_items,
+            onlyoffice_selected,
+        };
+        if let Err(err) = write_finish_apps_artifacts(&answers.root_mount, &cfg) {
+            emit!(&format!(
+                "Warning: failed to write /usr/local/bin/conchy-finish-apps: {err}"
+            ));
+            return None;
+        }
+        let summary = if pending_items.is_empty() {
+            "Reminder: Flathub remote setup was saved to /usr/local/bin/conchy-finish-apps. After connecting online, run: conchy-finish-apps".to_string()
+        } else {
+            let names: Vec<&str> = pending_items.iter().map(|i| i.id.as_str()).collect();
+            format!(
+                "Reminder: Deferred optional software ({}) saved to /usr/local/bin/conchy-finish-apps. After rebooting and connecting online (or enabling VPNx with ';vpnx'), run: conchy-finish-apps",
+                names.join(", ")
+            )
+        };
+        return Some(summary);
+    }
+
+    if !selected_items.is_empty() {
+        emit!("All selected optional software installed cleanly.");
+    }
+    None
 }
 
 pub(crate) fn install_limine_efi(
@@ -1561,5 +2085,104 @@ mod tests {
         assert!(script.contains("/var/lib/conchy/pending-tpm2-enroll"));
         assert!(script.contains("sudo conchy-system tpm enroll"));
         assert!(script.contains("/dev/nvme0n1p2"));
+    }
+
+    #[test]
+    fn resolves_fish_default_shell_with_bash_fallback() {
+        let tmp = tempdir().unwrap();
+        assert_eq!(resolve_user_login_shell(tmp.path()), "/bin/bash");
+
+        fs::create_dir_all(tmp.path().join("usr/bin")).unwrap();
+        fs::write(tmp.path().join("usr/bin/fish"), b"#!/bin/sh\n").unwrap();
+        assert_eq!(resolve_user_login_shell(tmp.path()), "/usr/bin/fish");
+    }
+
+    #[test]
+    fn filters_user_groups_including_docker_only_when_present() {
+        let tmp = tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("etc")).unwrap();
+        fs::create_dir_all(tmp.path().join("usr/bin")).unwrap();
+        fs::write(tmp.path().join("usr/bin/fish"), b"fish").unwrap();
+
+        // Without docker in /etc/group
+        fs::write(
+            tmp.path().join("etc/group"),
+            "root:x:0:\nwheel:x:10:\nvideo:x:20:\n_seatd:x:99:\n",
+        )
+        .unwrap();
+        let without_docker = filter_existing_user_groups(tmp.path());
+        assert_eq!(without_docker, vec!["wheel", "video", "_seatd"]);
+        let cmd_without = build_useradd_command(tmp.path(), "alice");
+        assert!(cmd_without.contains("-G wheel,video,_seatd"));
+        assert!(!cmd_without.contains("docker"));
+        assert!(cmd_without.contains("-s /usr/bin/fish alice"));
+
+        // With docker in /etc/group
+        fs::write(
+            tmp.path().join("etc/group"),
+            "wheel:x:10:\nvideo:x:20:\ninput:x:21:\naudio:x:22:\nnetwork:x:23:\n_seatd:x:99:\ndocker:x:990:\n",
+        )
+        .unwrap();
+        let with_docker = filter_existing_user_groups(tmp.path());
+        assert_eq!(
+            with_docker,
+            vec![
+                "wheel", "video", "input", "audio", "network", "_seatd", "docker"
+            ]
+        );
+        let cmd_with = build_useradd_command(tmp.path(), "alice");
+        assert!(cmd_with.contains("-G wheel,video,input,audio,network,_seatd,docker"));
+        assert!(cmd_with.contains("-s /usr/bin/fish alice"));
+    }
+
+    #[test]
+    fn enables_docker_and_bluetoothd_runit_services_when_present() {
+        let tmp = tempdir().unwrap();
+        // Neither service present -> nothing enabled
+        assert!(
+            enable_optional_runit_services(tmp.path())
+                .unwrap()
+                .is_empty()
+        );
+
+        // Only docker present
+        fs::create_dir_all(tmp.path().join("etc/sv/docker")).unwrap();
+        let enabled = enable_optional_runit_services(tmp.path()).unwrap();
+        assert_eq!(enabled, vec!["docker".to_string()]);
+        let docker_link = tmp.path().join("etc/runit/runsvdir/default/docker");
+        assert_eq!(
+            fs::read_link(&docker_link).unwrap(),
+            PathBuf::from("/etc/sv/docker")
+        );
+
+        // Add bluetoothd and verify idempotency for docker
+        fs::create_dir_all(tmp.path().join("etc/sv/bluetoothd")).unwrap();
+        let enabled_both = enable_optional_runit_services(tmp.path()).unwrap();
+        assert_eq!(
+            enabled_both,
+            vec!["docker".to_string(), "bluetoothd".to_string()]
+        );
+        let bt_link = tmp.path().join("etc/runit/runsvdir/default/bluetoothd");
+        assert_eq!(
+            fs::read_link(&bt_link).unwrap(),
+            PathBuf::from("/etc/sv/bluetoothd")
+        );
+    }
+
+    #[test]
+    fn offline_optional_xbps_repos_never_include_remote_urls() {
+        let configured = vec![
+            "https://repo-default.voidlinux.org/current".to_string(),
+            "http://example.invalid/repo".to_string(),
+        ];
+        let offline = resolve_optional_xbps_repositories(&configured, None, false);
+        assert!(
+            offline
+                .iter()
+                .all(|r| !r.starts_with("http://") && !r.starts_with("https://"))
+        );
+
+        let online = resolve_optional_xbps_repositories(&configured, None, true);
+        assert_eq!(online, configured);
     }
 }

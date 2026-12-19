@@ -23,7 +23,14 @@ use crate::software::{
 };
 
 pub const DEFAULT_USER_GROUPS: &[&str] = &[
-    "wheel", "video", "input", "audio", "network", "_seatd", "docker",
+    "wheel",
+    "video",
+    "input",
+    "audio",
+    "network",
+    "bluetooth",
+    "_seatd",
+    "docker",
 ];
 
 pub const OPTIONAL_RUNIT_SERVICES: &[&str] = &["docker", "bluetoothd"];
@@ -2173,18 +2180,25 @@ mod tests {
         // With docker in /etc/group
         fs::write(
             tmp.path().join("etc/group"),
-            "wheel:x:10:\nvideo:x:20:\ninput:x:21:\naudio:x:22:\nnetwork:x:23:\n_seatd:x:99:\ndocker:x:990:\n",
+            "wheel:x:10:\nvideo:x:20:\ninput:x:21:\naudio:x:22:\nnetwork:x:23:\nbluetooth:x:24:\n_seatd:x:99:\ndocker:x:990:\n",
         )
         .unwrap();
         let with_docker = filter_existing_user_groups(tmp.path());
         assert_eq!(
             with_docker,
             vec![
-                "wheel", "video", "input", "audio", "network", "_seatd", "docker"
+                "wheel",
+                "video",
+                "input",
+                "audio",
+                "network",
+                "bluetooth",
+                "_seatd",
+                "docker"
             ]
         );
         let cmd_with = build_useradd_command(tmp.path(), "alice");
-        assert!(cmd_with.contains("-G wheel,video,input,audio,network,_seatd,docker"));
+        assert!(cmd_with.contains("-G wheel,video,input,audio,network,bluetooth,_seatd,docker"));
         assert!(cmd_with.contains("-s /usr/bin/fish alice"));
     }
 

@@ -235,9 +235,11 @@ pub fn render_target_configs(
     cmdline_parts.push("rootflags=subvol=@,compress=zstd:3".to_string());
     cmdline_parts.push("rw".to_string());
     cmdline_parts.push("quiet".to_string());
+    cmdline_parts.push("loglevel=3".to_string());
+    cmdline_parts.push("rd.udev.log_level=3".to_string());
 
     let limine_conf = format!(
-        "timeout: 3\n\n/Conchy OS\n    protocol: linux\n    path: boot():/vmlinuz-{kernel_version}\n    module_path: boot():/initramfs-{kernel_version}.img\n    cmdline: {}\n",
+        "timeout: 1\nquiet: yes\n\n/Conchy OS\n    protocol: linux\n    path: boot():/vmlinuz-{kernel_version}\n    module_path: boot():/initramfs-{kernel_version}.img\n    cmdline: {}\n",
         cmdline_parts.join(" ")
     );
 

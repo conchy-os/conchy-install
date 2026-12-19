@@ -79,6 +79,11 @@ fn plan_and_rendered_configs_cover_btrfs_luks2_hibernation_and_snapper() {
     assert!(cfgs.limine_conf.contains("resume=/dev/mapper/cryptroot"));
     assert!(cfgs.limine_conf.contains("resume_offset=61888"));
     assert!(cfgs.limine_conf.contains("rootflags=subvol=@"));
+    assert!(cfgs.limine_conf.starts_with("timeout: 1\nquiet: yes\n"));
+    assert!(
+        cfgs.limine_conf
+            .contains("quiet loglevel=3 rd.udev.log_level=3")
+    );
 }
 
 #[test]

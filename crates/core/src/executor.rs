@@ -1262,9 +1262,39 @@ fn run_chroot_as_user_script(
     rc
 }
 
+/// Returns `true` if `<root>/var/lib/flatpak/repo/config` already defines `[remote "flathub"]`.
+pub(crate) fn is_flathub_remote_configured(root_mount: &Path) -> bool {
+    let repo_config = root_mount.join("var/lib/flatpak/repo/config");
+    let Ok(content) = fs::read_to_string(repo_config) else {
+        return false;
+    };
+    content
+        .lines()
+        .any(|line| line.trim() == r#"[remote "flathub"]"#)
+}
+
 fn install_optional_software_best_effort<F>(
     answers: &InstallAnswers,
     local_repo: Option<&Path>,
+    logger: &mut InstallLogger,
+    on_event: &mut F,
+) -> Option<String>
+where
+    F: FnMut(InstallEvent),
+{
+    install_optional_software_best_effort_with_network(
+        answers,
+        local_repo,
+        is_network_available(),
+        logger,
+        on_event,
+    )
+}
+
+fn install_optional_software_best_effort_with_network<F>(
+    answers: &InstallAnswers,
+    local_repo: Option<&Path>,
+    network_online: bool,
     logger: &mut InstallLogger,
     on_event: &mut F,
 ) -> Option<String>
@@ -1286,17 +1316,18 @@ where
         .is_ok();
     let selected_items = resolve_optional_software(&answers.optional_software);
     let onlyoffice_selected = selected_items.iter().any(|item| item.id == "onlyoffice");
-    let network_online = is_network_available();
     let root_str = answers.root_mount.to_string_lossy().into_owned();
 
-    let _resolv_guard = if network_online && (has_flatpak || !selected_items.is_empty()) {
+    let mut flathub_configured = has_flatpak && is_flathub_remote_configured(&answers.root_mount);
+    let needs_flathub_setup = has_flatpak && !flathub_configured;
+
+    let _resolv_guard = if network_online && (needs_flathub_setup || !selected_items.is_empty()) {
         ChrootResolvConfGuard::install(&answers.root_mount)
     } else {
         None
     };
 
-    let mut flathub_configured = false;
-    if has_flatpak && network_online {
+    if needs_flathub_setup && network_online {
         emit!("Configuring Flathub Flatpak remote (best-effort)");
         let rc = run_cmd(
             "chroot",
@@ -2184,5 +2215,96 @@ mod tests {
 
         let online = resolve_optional_xbps_repositories(&configured, None, true);
         assert_eq!(online, configured);
+    }
+
+    #[test]
+    fn detects_preconfigured_flathub_remote_in_ostree_config() {
+        let tmp = tempdir().unwrap();
+        assert!(!is_flathub_remote_configured(tmp.path()));
+
+        let repo_dir = tmp.path().join("var/lib/flatpak/repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let cfg = repo_dir.join("config");
+
+        fs::write(&cfg, "[core]\nrepo_version=1\n# [remote \"flathub\"]\n").unwrap();
+        assert!(!is_flathub_remote_configured(tmp.path()));
+
+        fs::write(
+            &cfg,
+            "[core]\nrepo_version=1\n\n[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\n",
+        )
+        .unwrap();
+        assert!(is_flathub_remote_configured(tmp.path()));
+    }
+
+    #[test]
+    fn offline_install_with_preconfigured_flathub_and_no_optional_software_skips_finish_apps() {
+        use crate::software::{
+            FINISH_APPS_FISH_HINT_REL_PATH, FINISH_APPS_PROFILE_HINT_REL_PATH, FINISH_APPS_REL_PATH,
+        };
+
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(root.join("usr/bin")).unwrap();
+        fs::write(root.join("usr/bin/flatpak"), b"#!/bin/sh\n").unwrap();
+        fs::create_dir_all(root.join("var/lib/flatpak/repo")).unwrap();
+        fs::write(
+            root.join("var/lib/flatpak/repo/config"),
+            "[core]\nrepo_version=1\n\n[remote \"flathub\"]\nurl=https://dl.flathub.org/repo/\n",
+        )
+        .unwrap();
+
+        let answers = InstallAnswers {
+            root_mount: root.clone(),
+            log_path: tmp.path().join("install.log"),
+            optional_software: Vec::new(),
+            ..InstallAnswers::default()
+        };
+        let mut logger = InstallLogger::open(&answers.log_path).unwrap();
+        let mut events = Vec::new();
+        let note = install_optional_software_best_effort_with_network(
+            &answers,
+            None,
+            false,
+            &mut logger,
+            &mut |ev| events.push(ev),
+        );
+
+        assert!(note.is_none());
+        assert!(!root.join(FINISH_APPS_REL_PATH).exists());
+        assert!(!root.join(FINISH_APPS_PROFILE_HINT_REL_PATH).exists());
+        assert!(!root.join(FINISH_APPS_FISH_HINT_REL_PATH).exists());
+    }
+
+    #[test]
+    fn offline_install_without_preconfigured_flathub_generates_finish_apps() {
+        use crate::software::{
+            FINISH_APPS_FISH_HINT_REL_PATH, FINISH_APPS_PROFILE_HINT_REL_PATH, FINISH_APPS_REL_PATH,
+        };
+
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(root.join("usr/bin")).unwrap();
+        fs::write(root.join("usr/bin/flatpak"), b"#!/bin/sh\n").unwrap();
+
+        let answers = InstallAnswers {
+            root_mount: root.clone(),
+            log_path: tmp.path().join("install.log"),
+            optional_software: Vec::new(),
+            ..InstallAnswers::default()
+        };
+        let mut logger = InstallLogger::open(&answers.log_path).unwrap();
+        let note = install_optional_software_best_effort_with_network(
+            &answers,
+            None,
+            false,
+            &mut logger,
+            &mut |_| {},
+        );
+
+        assert!(note.is_some());
+        assert!(root.join(FINISH_APPS_REL_PATH).is_file());
+        assert!(root.join(FINISH_APPS_PROFILE_HINT_REL_PATH).is_file());
+        assert!(root.join(FINISH_APPS_FISH_HINT_REL_PATH).is_file());
     }
 }

@@ -312,7 +312,7 @@ else
     exit 1
 fi
 
-data_tar="$(find "$tmp_dir/deb" -maxdepth 1 -name 'data.tar*' | head -n 1)"
+data_tar="$(find "$tmp_dir/deb" -maxdepth 1 -name 'data.tar*' -print -quit)"
 if [ -z "$data_tar" ]; then
     echo "zcode: data.tar.* not found inside .deb archive" >&2
     exit 1
@@ -326,10 +326,10 @@ fi
 
 src_app=""
 if [ -d "$tmp_dir/root/opt" ]; then
-    src_app="$(find "$tmp_dir/root/opt" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    src_app="$(find "$tmp_dir/root/opt" -mindepth 1 -maxdepth 1 -type d -print -quit)"
 fi
 if [ -z "$src_app" ] && [ -d "$tmp_dir/root/usr/lib" ]; then
-    src_app="$(find "$tmp_dir/root/usr/lib" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    src_app="$(find "$tmp_dir/root/usr/lib" -mindepth 1 -maxdepth 1 -type d -print -quit)"
 fi
 if [ -z "$src_app" ]; then
     echo "zcode: could not locate extracted application payload" >&2
@@ -348,7 +348,7 @@ for candidate in "$install_dir/zcode" "$install_dir/ZCode" "$install_dir/bin/zco
     fi
 done
 if [ -z "$zcode_bin" ]; then
-    zcode_bin="$(find "$install_dir" -maxdepth 2 -type f -iname '*zcode*' -perm -u+x | head -n 1)"
+    zcode_bin="$(find "$install_dir" -maxdepth 2 -type f -iname '*zcode*' -perm -u+x -print -quit)"
 fi
 if [ -z "$zcode_bin" ]; then
     echo "zcode: could not locate zcode executable in $install_dir" >&2
@@ -364,7 +364,7 @@ if [ -d "$tmp_dir/root/usr/share/icons" ]; then
 fi
 
 icon_name="zcode"
-extracted_desktop="$(find "$tmp_dir/root/usr/share/applications" -maxdepth 1 -name '*.desktop' 2>/dev/null | head -n 1 || true)"
+extracted_desktop="$(find "$tmp_dir/root/usr/share/applications" -maxdepth 1 -name '*.desktop' -print -quit 2>/dev/null || true)"
 if [ -n "$extracted_desktop" ]; then
     parsed_icon="$(grep -m1 '^Icon=' "$extracted_desktop" | cut -d= -f2- || true)"
     if [ -n "$parsed_icon" ]; then
@@ -855,6 +855,43 @@ mod tests {
         assert!(
             out.status.success(),
             "generated script failed bash -n: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn zcode_install_script_avoids_sigpipe_under_pipefail() {
+        let script = render_zcode_install_script(ZCODE_DEB_URL);
+        assert!(
+            !script.contains("| head -n 1"),
+            "find | head -n 1 triggers SIGPIPE/141 under set -euo pipefail"
+        );
+        assert!(script.contains(
+            r#"find "$install_dir" -maxdepth 2 -type f -iname '*zcode*' -perm -u+x -print -quit"#
+        ));
+
+        // Verify the find -print -quit lookup succeeds under set -euo pipefail even when
+        // hundreds of matching executables exist (where `| head -n 1` would die with SIGPIPE).
+        let tmp = tempdir().unwrap();
+        let install_dir = tmp.path().join("zcode-app");
+        fs::create_dir_all(install_dir.join("sub")).unwrap();
+        for i in 0..200 {
+            let p = install_dir.join(format!("sub/zcode-helper-{i:03}"));
+            fs::write(&p, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = std::process::Command::new("bash")
+            .args([
+                "-c",
+                r#"set -euo pipefail; install_dir="$1"; zcode_bin="$(find "$install_dir" -maxdepth 2 -type f -iname '*zcode*' -perm -u+x -print -quit)"; [ -n "$zcode_bin" ]"#,
+                "--",
+                &install_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("bash should execute");
+        assert!(
+            out.status.success(),
+            "find -print -quit failed under pipefail: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }

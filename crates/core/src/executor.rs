@@ -732,6 +732,23 @@ where
         &configs.snapper_root_config,
     )?;
     if let Some(home_cfg) = &configs.snapper_home_config {
+        // Snapper's home configuration needs its own nested Btrfs subvolume.
+        let home_snapshots = answers.root_mount.join("home/.snapshots");
+        let home_snapshots_str = home_snapshots.to_string_lossy();
+        if !home_snapshots.exists() {
+            run_checked(
+                "btrfs",
+                &["subvolume", "create", &home_snapshots_str],
+                &mut logger,
+            )?;
+        } else {
+            run_checked(
+                "btrfs",
+                &["subvolume", "show", &home_snapshots_str],
+                &mut logger,
+            )?;
+        }
+        fs::set_permissions(&home_snapshots, fs::Permissions::from_mode(0o750))?;
         fs::write(
             answers.root_mount.join("etc/snapper/configs/home"),
             home_cfg,

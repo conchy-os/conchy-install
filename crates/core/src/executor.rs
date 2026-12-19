@@ -693,6 +693,11 @@ where
         dracut_dir.join("10-conchy-resume.conf"),
         &configs.dracut_conf,
     )?;
+    if let Some(plymouth) = &configs.plymouth_conf {
+        let plymouth_dir = answers.root_mount.join("etc/plymouth");
+        fs::create_dir_all(&plymouth_dir)?;
+        fs::write(plymouth_dir.join("plymouthd.conf"), plymouth)?;
+    }
     if let Some(sb_cfg) = &configs.secureboot_conf {
         let conchy_etc = answers.root_mount.join("etc/conchy");
         fs::create_dir_all(&conchy_etc)?;

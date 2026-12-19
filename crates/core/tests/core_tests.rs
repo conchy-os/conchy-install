@@ -84,6 +84,35 @@ fn plan_and_rendered_configs_cover_btrfs_luks2_hibernation_and_snapper() {
         cfgs.limine_conf
             .contains("quiet loglevel=3 rd.udev.log_level=3")
     );
+    assert!(cfgs.plymouth_conf.is_none());
+    assert!(!cfgs.limine_conf.contains(" splash"));
+}
+
+#[test]
+fn tpm2_installs_use_graphical_pin_prompt() {
+    let answers = InstallAnswers {
+        disk: "/dev/nvme0n1".into(),
+        password: "pw".into(),
+        encrypt_luks: true,
+        luks_passphrase: Some("recovery".into()),
+        enable_tpm2: true,
+        tpm2_pin: Some("123456".into()),
+        ..Default::default()
+    };
+    let plan = build_install_plan(&answers);
+    let cfgs = render_target_configs(
+        &answers,
+        &plan,
+        "ABCD-1234",
+        "btrfs-uuid",
+        Some("luks-uuid"),
+        None,
+        "6.18.67_1",
+    );
+    assert!(cfgs.dracut_conf.contains("conchy-tpm2 plymouth"));
+    assert!(!cfgs.dracut_conf.contains("fcoe-uefi plymouth"));
+    assert!(cfgs.limine_conf.contains(" splash"));
+    assert!(cfgs.plymouth_conf.unwrap().contains("Theme=conchy"));
 }
 
 #[test]
